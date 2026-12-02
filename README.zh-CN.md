@@ -22,7 +22,7 @@
   并且在最后一步才执行。以后从备份恢复时会重新 star（star 时间会变成恢复当天）。
 - **可选的 AI 助手。** 在右侧对话面板里直接对 AI 说「把量化相关的仓库移到 Finance」
   「把 FunProjects 按主题拆成三个列表」，每次回答都作为一步可撤销的修改写进草稿。AI 只会改草稿。
-  通过本机的 **Claude Code** 或 **Codex** 运行，使用它们自己的会员订阅，不需要 API key，也不会另外收费。
+  通过本机的 **Claude Code**、**Codex** 或 **Antigravity** 运行，使用它们自己的会员订阅，不需要 API key，也不会另外收费。
 - **中文或英文界面。** 顶部栏最右侧一个开关即可切换整个界面，见[界面语言](#界面语言)。
 
 ![预览修改](docs/screenshots/preview.png)
@@ -33,7 +33,7 @@
 - 带 `user` 权限的 GitHub token。最简单的方式是安装 [GitHub CLI](https://cli.github.com/)，
   运行 `gh auth login` 登录，再运行 `gh auth refresh -h github.com -s user`。也可以设置 `GH_TOKEN`。
 - `pip install pyyaml`：只有命令行的 `layout.yaml` 流程需要。
-- 可选（AI 功能）：用会员账号登录好的 `claude`（Claude Code）或 `codex` 命令。
+- 可选（AI 功能）：用会员账号登录好的 `claude`（Claude Code）、`codex`（Codex）或 `agy`（Antigravity）命令。
 
 ## 快速开始
 
@@ -51,7 +51,9 @@ python3 star_lists_ui.py          # 在浏览器打开 http://127.0.0.1:8765/#t=
 cd app && ./build_app.sh --install    # 需要 Xcode Command Line Tools；安装为「Starshelf.app」
 ```
 
-小程序只是一个窗口，里面是同一个本地网页。数据默认保存在
+小程序是围绕同一个本地网页的原生 macOS 窗口，内置完整原生菜单与快捷键（`⌘F` 搜索、`⌘N` 新建列表、
+`⌘1`–`⌘3` 切换视图、`⌘I` AI 助手、`⌘↩` 预览修改、`⌘R` 从 GitHub 重新读取、`⌘Z`/`⇧⌘Z` 撤销/重做、
+`⌘/` 快捷键速查）。数据默认保存在
 `~/Library/Application Support/Starshelf`。要换文件夹：
 
 ```bash
@@ -98,8 +100,9 @@ python3 star_lists.py restore stars_backup/snapshots/<文件>.json
 |---|---|---|
 | Claude Code（默认） | `claude -p`，使用 Claude Code 的登录 | 不开任何工具、不加载 MCP 服务器和用户设置。 |
 | Codex | `codex exec`，使用 Codex / ChatGPT 的登录 | 在空文件夹的只读沙箱里运行，但无法完全关掉它的工具；页面会显示安全提示。 |
+| Antigravity | `agy`（`stream-json`），使用 Antigravity 的登录 | 空文件夹、终端沙箱及拒绝工具的会话设置，但无法确认工具和 MCP 已全部禁用；页面会显示安全提示。 |
 
-可以用 `STAR_LISTS_CLAUDE_MODEL`、`STAR_LISTS_CODEX_MODEL` 更换模型。每次调用都计入对应工具的会员用量限额；
+可以用 `STAR_LISTS_CLAUDE_MODEL`、`STAR_LISTS_CODEX_MODEL`、`STAR_LISTS_AGY_MODEL`（默认 `gemini-4-neon-high`）更换模型。每次调用都计入对应工具的会员用量限额；
 Starshelf 会从命令的环境变量里去掉 API key，确保使用的是会员登录。
 
 ## 界面语言
@@ -123,7 +126,7 @@ Starshelf 会从命令的环境变量里去掉 API key，确保使用的是会�
 - 网页只在 `127.0.0.1` 上提供；每个 API 请求都要带本次运行的密钥，并检查 Host 和 Origin。
   GitHub token 只留在本机的 Python 进程里。
 - 数据只会发给 GitHub。使用 AI 助手时，仓库名、语言、简介和列表名会发给你选择的 AI 服务
-  （Anthropic 或 OpenAI）。GitHub token 不会发给任何 AI 服务。
+  （Anthropic、OpenAI 或 Google）。GitHub token 不会发给任何 AI 服务。
 
 ## 测试
 
