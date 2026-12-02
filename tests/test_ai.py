@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -797,6 +798,82 @@ check("a chat job runs in the language of the request that started it", j["statu
 check("default language from the locale", ui.default_lang({"LANG": "zh_CN.UTF-8"}) == "zh"
       and ui.default_lang({"LANG": "en_US.UTF-8"}) == "en" and ui.default_lang({}) == "en"
       and ui.default_lang({"LC_ALL": "zh_TW.UTF-8", "LANG": "en_US.UTF-8"}) == "zh")
+
+
+class SlowStatus(FakeSuggester):
+    """A backend whose status check takes a while, like a real CLI probe; it records the thread's language."""
+
+    def __init__(self, id: str, wait: float) -> None:
+        super().__init__(id=id, label=id)
+        self.wait, self.langs = wait, []
+
+    def status(self) -> dict[str, Any]:
+        time.sleep(self.wait)
+        self.langs.append(sl.get_lang())
+        return super().status()
+
+
+slow = [SlowStatus("claude-code", 0.4), SlowStatus("codex", 0.1), SlowStatus("antigravity", 0.25)]
+slow[0].available = False
+app_slow = ui.App(None, work, suggesters=slow)
+sl.set_lang("zh")
+t0 = time.monotonic()
+b = app_slow._backends()
+took = time.monotonic() - t0
+check("backends are probed at the same time, in their fixed order", took < 0.65
+      and [x["id"] for x in b["backends"]] == ["claude-code", "codex", "antigravity"] and b["default"] == "codex",
+      f"{took:.2f}s {b}")
+check("each parallel probe uses the request's language", all(s.langs == ["zh"] for s in slow)
+      and b["backends"][0]["reason"] == "claude-code 还没有登录。", str([s.langs for s in slow]))
+check("an App does not probe the backends by itself (tests stay deterministic)",
+      not any(s.calls for s in slow) and len(slow[0].langs) == 1)
+sl.set_lang("en")
+app_slow.warm_backends("en").join(5)
+check("warm-up probes every backend once in the background, in the given language",
+      [s.langs for s in slow] == [["zh", "en"]] * 3, str([s.langs for s in slow]))
+
+
+class CachedSlow(ai._CachedStatus):
+    """A real cached status (as the CLI backends use) whose check is slow; it counts its checks."""
+
+    def __init__(self, id: str) -> None:
+        super().__init__()
+        self.id, self.checks = id, 0
+
+    def _check(self) -> dict[str, Any]:
+        self.checks += 1
+        time.sleep(0.3)
+        return {"id": self.id, "label": self.id, "provider": "x", "model": "m", "note": "", "warning": "",
+                "available": True, "reason": "", "setup": []}
+
+
+cached = [CachedSlow("claude-code"), CachedSlow("codex"), CachedSlow("antigravity")]
+app_c = ui.App(None, work, suggesters=cached)
+errs: list[str] = []
+
+
+def guarded(fn: Any) -> Any:
+    def run() -> None:
+        sl.set_lang("en")
+        try:
+            fn()
+        except Exception as exc:  # noqa: BLE001 - the test records any error
+            errs.append(repr(exc))
+    return run
+
+
+sl.set_lang("en")
+warm = app_c.warm_backends("en")
+others = [threading.Thread(target=guarded(app_c._backends)),
+          threading.Thread(target=guarded(lambda: app_c._pick_backend({"backend": "codex"}))),
+          threading.Thread(target=guarded(lambda: app_c._pick_backend({})))]
+for th in others:
+    th.start()
+warm.join(10)
+for th in others:
+    th.join(10)
+check("warm-up and concurrent status requests: no errors, one check per backend",
+      not errs and [c.checks for c in cached] == [1, 1, 1], f"{errs} {[c.checks for c in cached]}")
 
 # --------------------------------------------------------------------------- report
 fails = [r for r in results if not r[1]]

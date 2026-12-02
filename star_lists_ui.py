@@ -29,6 +29,7 @@ import threading
 import time
 import traceback
 import webbrowser
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -253,6 +254,10 @@ class App:
         self.settle = settle
         self.token = secrets.token_urlsafe(18)
         self.lock = threading.RLock()
+        # Backend status checks run one at a time (the backends' status caches are not thread-safe, and
+        # a second caller should wait for a running check instead of starting the CLIs again). A lock of
+        # its own, so a slow check never blocks the draft or apply endpoints; it never takes self.lock.
+        self._backends_lock = threading.Lock()
         self.baseline: Optional[sl.State] = None
         self.job = Job()
         self.suggesters: list[ai.Suggester] = suggesters if suggesters is not None else ai.default_backends()
@@ -378,16 +383,47 @@ class App:
 
     # ---- AI assistant (draft only: nothing here writes to GitHub)
     def _backends(self) -> dict[str, Any]:
-        backends = [s.status() for s in self.suggesters]
+        """Every backend's status, probed at the same time (each check may start a slow CLI), in a fixed order."""
+        with self._backends_lock:
+            return self._probe_backends()
+
+    def _probe_backends(self) -> dict[str, Any]:
+        """``_backends()`` without the lock; the caller holds ``self._backends_lock``."""
+        lang = sl.get_lang()   # the language is per thread: each probe thread uses the request's language
+
+        def probe(s: ai.Suggester) -> dict[str, Any]:
+            sl.set_lang(lang)
+            return s.status()
+
+        if len(self.suggesters) <= 1:
+            backends = [s.status() for s in self.suggesters]
+        else:
+            with ThreadPoolExecutor(max_workers=len(self.suggesters), thread_name_prefix="star-lists-probe") as pool:
+                backends = list(pool.map(probe, self.suggesters))   # map keeps the order of self.suggesters
         default = next((b["id"] for b in backends if b.get("available")), backends[0]["id"] if backends else "")
         return {"backends": backends, "default": default}
 
+    def warm_backends(self, lang: str = "en") -> threading.Thread:
+        """Check the AI backends once in the background, so the assistant opens without a wait.
+
+        Only ``main()`` calls this; tests that build an ``App`` stay deterministic."""
+        def run() -> None:
+            sl.set_lang(lang)
+            try:
+                self._backends()
+            except Exception:  # noqa: BLE001 - a failed warm-up only means the first open checks again
+                pass
+        t = threading.Thread(target=run, daemon=True, name="star-lists-warm-ai")
+        t.start()
+        return t
+
     def _pick_backend(self, body: dict[str, Any]) -> tuple[ai.Suggester, dict[str, Any]]:
-        wanted = body.get("backend") or self._backends()["default"]
-        suggester = next((s for s in self.suggesters if s.id == wanted), None)
-        if suggester is None:
-            raise ai.AIError(sl.tr("没有这个 AI 选项", "There is no such AI option."))
-        status = suggester.status()
+        with self._backends_lock:
+            wanted = body.get("backend") or self._probe_backends()["default"]
+            suggester = next((s for s in self.suggesters if s.id == wanted), None)
+            if suggester is None:
+                raise ai.AIError(sl.tr("没有这个 AI 选项", "There is no such AI option."))
+            status = suggester.status()
         if not status.get("available"):
             reason = status.get("reason") or sl.tr("AI 不可用", "The AI is not available.")
             raise ai.AIError("\n".join([reason] + list(status.get("setup") or [])))
@@ -732,18 +768,19 @@ def main(argv: Optional[list[str]] = None, client: Optional[sl.Client] = None) -
         return 2
     port = server.server_address[1]
     url = f"http://127.0.0.1:{port}/#t={app.token}&lang={args.lang}"
-    write_lock(workdir, url, port)
-    for sig in (signal.SIGTERM, getattr(signal, "SIGHUP", None)):  # no SIGHUP on Windows
-        if sig is not None:
-            signal.signal(sig, _interrupt)
-    if args.exit_with_parent:
-        threading.Thread(target=watch_parent, args=(server, app, os.getppid()), daemon=True).start()
-    print(sl.tr(f"Starshelf 已启动: {url}\n数据文件夹: {workdir}\n关闭: 在这个窗口按 Ctrl+C",
-                f"Starshelf is running: {url}\nData folder: {workdir}\nTo stop: press Ctrl+C in this window"),
-          flush=True)
-    if not args.no_browser:
-        threading.Timer(0.5, webbrowser.open, args=(url,)).start()
     try:
+        write_lock(workdir, url, port)
+        for sig in (signal.SIGTERM, getattr(signal, "SIGHUP", None)):  # no SIGHUP on Windows
+            if sig is not None:
+                signal.signal(sig, _interrupt)
+        if args.exit_with_parent:
+            threading.Thread(target=watch_parent, args=(server, app, os.getppid()), daemon=True).start()
+        print(sl.tr(f"Starshelf 已启动: {url}\n数据文件夹: {workdir}\n关闭: 在这个窗口按 Ctrl+C",
+                    f"Starshelf is running: {url}\nData folder: {workdir}\nTo stop: press Ctrl+C in this window"),
+              flush=True)
+        app.warm_backends(args.lang)
+        if not args.no_browser:
+            threading.Timer(0.5, webbrowser.open, args=(url,)).start()
         server.serve_forever(poll_interval=0.5)
     except KeyboardInterrupt:
         if app.job.status == "running":

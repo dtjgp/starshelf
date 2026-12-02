@@ -195,6 +195,12 @@ def overflow(pg) -> list[str]:
       return out; }""")
 
 
+def search(pg, text: str) -> None:
+    """Type into the search box and wait for the (debounced) search to show its rows."""
+    pg.fill("#q", text)
+    expect(pg.locator("#rows[aria-busy=true]")).to_have_count(0)
+
+
 def clean(pg) -> None:
     """Back to no changes, no toast, no selection, mouse out of the way."""
     pg.keyboard.press("Escape")
@@ -288,7 +294,7 @@ with sync_playwright() as p:
 
     # -- bulk add search results
     page.click(".vbtn[data-view=all]")
-    page.fill("#q", "paper")
+    search(page, "paper")
     check("search filters rows", rows.count() == len(paper_hits), f"{rows.count()} vs {len(paper_hits)}")
     page.check("#selAll")
     check("select all visible", page.locator("#countLabel").inner_text() == f"已选 {len(paper_hits)} 个")
@@ -345,7 +351,7 @@ with sync_playwright() as p:
     page.keyboard.press("Escape")
 
     # -- drag & drop codecarbon onto SmartGrid
-    page.fill("#q", "codecarbon")
+    search(page, "codecarbon")
     page.locator("#rows .row").first.drag_to(page.locator("#lists .litem", has_text="SmartGrid"))
     check("drag & drop adds to list", page.locator("#rows .row").first.locator(".chip.added", has_text="SmartGrid").count() == 1)
     page.fill("#q", "")
@@ -991,7 +997,7 @@ with sync_playwright() as p:
     kd = bp.locator("#keysDialog")
     rows_k = kd.locator(".krow")
     check("K13 ⌘/ opens the cheat sheet with one row per registry entry", kd.is_visible() and rows_k.count() == 14, str(rows_k.count()))
-    check("K13 browser marks the 6 app-only rows", kd.locator(".krow .kapp").count() == 6
+    check("K13 browser marks the 5 rows that have no browser key as app-only", kd.locator(".krow .kapp").count() == 5
           and "仅在 Starshelf App 中可用" in kd.inner_text() and kd.locator("kbd.off").count() == 6, kd.inner_text()[:300])
     bp.keyboard.press("Escape")
     closed_esc = not kd.is_visible()
@@ -1175,8 +1181,169 @@ with sync_playwright() as p:
     check("K16 one ⌘Z = one undo step; one menu command = one more", c2 > c1 > c0 and after_key == c1 and r_menu == "ok"
           and after_menu == c0, f"{c0} {c1} {c2} {after_key} {after_menu}")
     clean(kp)
+    # ---------------------------------------------------------------- PR #15: P0 quick wins (P1-P5)
+    rows = kp.locator("#rows .row")
+    label = lambda: kp.locator("#countLabel").inner_text()  # noqa: E731
+    name_of = lambda loc: loc.locator("a.name").inner_text().strip()  # noqa: E731
+    clean(kp)
+    kp.click(".vbtn[data-view=all]")
+    # P1 the selection survives searches; the label counts the hidden ones; bulk actions use all of them
+    search(kp, "paper")
+    n_paper = rows.count()
+    paper_names = {name_of(rows.nth(i)) for i in range(n_paper)}
+    kp.check("#selAll")
+    search(kp, "data")
+    extra = next(i for i in range(rows.count()) if name_of(rows.nth(i)) not in paper_names)
+    shown_sel = kp.locator("#rows .row.sel").count()
+    hidden = n_paper - shown_sel
+    lab1 = label()
+    rows.nth(extra).locator("input[type=checkbox]").check()
+    lab2 = label()
+    ind = kp.evaluate("[document.querySelector('#selAll').checked, document.querySelector('#selAll').indeterminate]")
+    check("P1 a search keeps the selection; the label counts hidden rows", n_paper > 1 and hidden > 0
+          and lab1 == f"已选 {n_paper} 个（其中 {hidden} 个当前隐藏）"
+          and lab2 == f"已选 {n_paper + 1} 个（其中 {hidden} 个当前隐藏）" and ind == [False, True], f"{lab1} | {lab2} | {ind}")
+    search(kp, "")
+    check("P1 clearing the search shows every selected row", label() == f"已选 {n_paper + 1} 个"
+          and kp.locator("#rows .row.sel").count() == n_paper + 1, label())
+    search(kp, "paper")
+    kp.uncheck("#selAll")
+    check("P1 unticking 'select all' deselects only the visible rows", label() == "已选 1 个（其中 1 个当前隐藏）", label())
+    kp.check("#selAll")
+    search(kp, "")
+    kp.keyboard.press(f"{M}+n")
+    kp.fill("#ldName", "Accumulated")
+    kp.click("#ldSave")
+    acc = kp.locator("#lists .litem", has_text="Accumulated")
+    check("P1 a bulk action uses hidden and visible selected rows", acc.locator(".n").inner_text() == str(n_paper + 1),
+          acc.locator(".n").inner_text())
+    acc.locator("[data-act=view]").click()
+    rows.nth(0).locator("input[type=checkbox]").check()
+    rows.nth(1).locator("input[type=checkbox]").check()
+    search(kp, name_of(rows.nth(0)))
+    kp.click("#bRemove")
+    check("P1 'remove from list' also removes the hidden selected rows", acc.locator(".n").inner_text() == str(n_paper - 1),
+          acc.locator(".n").inner_text())
+    search(kp, "")
+    kp.keyboard.press("Escape")
+    clean(kp)
+    kp.click(".vbtn[data-view=all]")
+    check("P1 no selection is left after discarding the draft", "已选" not in label(), label())
+
+    # P2 the AI drawer shows the backend's model and note, above any security warning
+    kp.click("#btnChat")
+    expect(kp.locator("#chatNote .chat-meta")).to_be_visible(timeout=10000)
+    meta_cc = kp.locator("#chatNote .chat-meta").inner_text()
+    no_warn_cc = kp.locator("#chatNote .warn").count() == 0
+    kp.select_option("#chatBackend", "codex")
+    order = kp.evaluate("[...document.querySelector('#chatNote').children].map(e => e.className)")
+    check("P2 model and note shown for an available backend", meta_cc == "模型：fake-model · Claude Code 的说明" and no_warn_cc,
+          meta_cc)
+    check("P2 the note stays above the red warning, which is unchanged", order == ["chat-meta", "warn"]
+          and kp.locator("#chatNote .warn b").inner_text() != "", str(order))
+    kp.select_option("#chatBackend", "claude-code")
+    kp.click("#chatClose")
+
+    # P3 the app is told about unapplied changes and about a full set of lists (Swift side checked statically)
+    check("P3 Swift shows unapplied changes as the edited dot and a Dock badge, reset with the page state",
+          "window?.isDocumentEdited = n > 0" in SWIFT_SRC and "NSApp.dockTile.badgeLabel = n > 0 ? String(n) : nil" in SWIFT_SRC
+          and "let n = page.ready ? page.changes : 0" in SWIFT_SRC and "didSet { showUnapplied() }" in SWIFT_SRC)
+    check("P3 Swift accepts page messages only over http from 127.0.0.1 on the backend's port",
+          'origin.protocol == "http" && origin.host == "127.0.0.1" && origin.port == port' in SWIFT_SRC)
+
+    # P4 list cap: N / 32 next to the heading, New list off and ⌘N blocked at 32
+    cap = kp.locator("#listCap")
+    n_lists = kp.locator("#lists .litem").count()
+    cap0 = cap.inner_text()
+    for i in range(32 - n_lists):
+        kp.click("#btnNewList")
+        kp.fill("#ldName", f"Cap {i}")
+        kp.click("#ldSave")
+    kp.locator("#toast").evaluate("el => el.hidden = true")
+    kp.locator("body").click(position={"x": 700, "y": 10})
+    kp.keyboard.press(f"{M}+n")
+    full_toast = kp.locator("#toastMsg").inner_text()
+    r_new = kp.evaluate("window.starshelfCommand('list.new', 'menu')")
+    st_full = last_state(kp)
+    check("P4 the sidebar shows the number of lists out of 32", cap0 == f"{n_lists} / 32" and cap.inner_text() == "32 / 32"
+          and "full" in (cap.get_attribute("class") or ""), f"{cap0} {cap.inner_text()}")
+    check("P4 at 32 lists New list is off, ⌘N and the menu are blocked with GitHub's limit",
+          kp.locator("#btnNewList").is_disabled() and not kp.locator("#listDialog").is_visible()
+          and full_toast == "GitHub 最多允许 32 个列表。请先删除一个列表，再新建。" and r_new == "blocked"
+          and st_full.get("listsFull") is True, f"{full_toast} {r_new} {st_full}")
+    kp.locator("#rows .row").first.locator("[data-act=pick-lists]").click()
+    kp.locator("#popover .opt", has_text="新建列表").click()
+    check("P4 the picker's 'New list…' is blocked too", not kp.locator("#listDialog").is_visible())
+    kp.keyboard.press("Escape")
+    doomed = kp.locator("#lists .litem", has_text="FunProjects")   # a list that exists on GitHub
+    doomed.hover(); doomed.locator("[data-act=edit]").click()
+    kp.click("#ldDelete"); kp.click("#ldDelete")
+    kp.click("#btnNewList"); kp.fill("#ldName", "Cap again"); kp.click("#ldSave")
+    kp.locator("#toast").evaluate("el => el.hidden = true")
+    doomed.locator("[data-act=undelete]").click()
+    check("P4 restoring a deleted list is blocked at 32 lists", cap.inner_text() == "32 / 32"
+          and "doomed" in (doomed.get_attribute("class") or "")
+          and kp.locator("#toastMsg").inner_text() == "GitHub 最多允许 32 个列表。请先删除一个列表，再新建。",
+          f"{cap.inner_text()} {kp.locator('#toastMsg').inner_text()}")
+    clean(kp)
+    check("P4 discarding frees the cap again", cap.inner_text() == f"{n_lists} / 32" and kp.locator("#btnNewList").is_enabled()
+          and last_state(kp).get("listsFull") is False)
+
+    # P4 search waits for a pause in typing; Esc cancels a pending search
+    total = rows.count()
+    kp.fill("#q", "paper")
+    busy_rows = rows.count()
+    kp.keyboard.press("Escape")
+    kp.wait_for_timeout(300)
+    check("P4 search is debounced and Esc cancels the pending search", busy_rows == total and rows.count() == total
+          and kp.locator("#q").input_value() == "" and kp.locator("#rows[aria-busy]").count() == 0, f"{busy_rows} {rows.count()}")
+    kp.fill("#q", "paper")
+    kp.locator("#q").blur()          # in the search box ⌘A selects its text; outside it selects rows
+    kp.keyboard.press(f"{M}+a")
+    check("P4 ⌘A right after typing selects the search results, not the old rows", label() == f"已选 {n_paper} 个", label())
+    kp.keyboard.press("Escape"); kp.keyboard.press("Escape"); kp.keyboard.press("Escape")
+    clean(kp)
+
+    # P5 the app sees "running" as soon as an apply starts
+    app.sleep = 0.4   # slow the fake GitHub writes down so the apply is still running when we look
+    change(kp, 0)
+    change(kp, 1)
+    kp.evaluate("window.__posted = []")
+    kp.keyboard.press(f"{M}+Enter")
+    expect(kp.locator("#rvActions button.primary")).to_be_enabled(timeout=15000)
+    kp.locator("#rvActions button.primary").click()
+    first_running = kp.evaluate("""() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() =>
+        r((window.__posted || []).filter(m => m.state).map(m => m.state.running)))))""")
+    expect(kp.locator("#btnReview")).not_to_have_class(re.compile("running"), timeout=30000)
+    app.sleep = 0
+    kp.wait_for_timeout(200)
+    check("P5 the apply reports running: true at once, then false when it ends", first_running[-1:] == [True]
+          and last_state(kp).get("running") is False, str(first_running))
+    kp.keyboard.press("Escape")
+    clean(kp)
+
+    # P4 the sort order is remembered in this browser; a bad stored value falls back
+    sc, sp = open_page(False)
+    sp.select_option("#sort", "name")
+    first_by_name = name_of(sp.locator("#rows .row").first)
+    sp.reload()
+    expect(sp.locator("#app")).to_be_visible(timeout=15000)
+    kept = sp.locator("#sort").input_value()
+    same_first = name_of(sp.locator("#rows .row").first) == first_by_name
+    sp.evaluate("localStorage.setItem('sl-sort', 'bogus')")
+    sp.reload()
+    expect(sp.locator("#app")).to_be_visible(timeout=15000)
+    check("P4 the sort order survives a reload; an unknown stored value falls back",
+          kept == "name" and same_first and sp.locator("#sort").input_value() == "starred", f"{kept} {same_first}")
+    # P5 browser cheat sheet: the search row works with "/", so it is not marked app-only
+    sp.keyboard.press(f"{M}+Slash")
+    srow = sp.locator('#keysDialog .krow[data-id="search.focus"]')
+    check("P5 the search row is not marked app-only in a browser (⌘F dimmed, / usable)", srow.locator(".kapp").count() == 0
+          and srow.locator("kbd.off").count() == 1 and srow.locator("kbd:not(.off)").count() == 1)
+    sp.keyboard.press("Escape")
+    sc.close()
     ac.close()
-    check("no JS errors or missing strings (PR #3 checks)", not errors, "\n".join(errors[:10]))
+    check("no JS errors or missing strings (PR #3 and #15 checks)", not errors, "\n".join(errors[:10]))
     browser.close()
 
 server.shutdown()

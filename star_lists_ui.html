@@ -185,7 +185,10 @@ button.quiet:hover:not(:disabled) { background: var(--sunk); border-color: trans
 .n { margin-left: auto; color: var(--ink-3); font: var(--t-caption); text-align: right; }
 .side-head { display: flex; align-items: center; justify-content: space-between; padding: 0 2px 4px 10px; }
 .side-head h2 { margin: 0; font: 600 12px/16px var(--font-sans); color: var(--ink-2); }
+.side-head .cap { font-weight: 400; color: var(--ink-3); font-variant-numeric: tabular-nums; }
+.side-head .cap.full { color: var(--remove); font-weight: 600; }
 #btnNewList { color: var(--accent); font-weight: 500; padding: 3px 8px; display: inline-flex; align-items: center; gap: 4px; }
+#btnNewList:disabled { color: var(--ink-3); }
 #btnNewList::before { content: "+"; font: 500 15px/1 var(--font-sans); }
 .lists { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 1px; }
 .litem { display: flex; align-items: center; border-radius: 7px; position: relative; }
@@ -414,6 +417,8 @@ body.resizing { cursor: col-resize; user-select: none; }
 .chat-note { padding: 8px 14px 0; font: var(--t-caption); color: var(--ink-2); }
 .chat-note:empty { display: none; }
 .chat-note .warn { margin-top: 0; padding: 7px 10px; font: var(--t-caption); }
+.chat-meta { font: 400 12px/16px var(--font-sans); color: var(--ink-2); }
+.chat-meta + .warn { margin-top: 6px; }
 .chat-log { flex: 1; overflow: auto; padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; }
 .msg { max-width: 92%; padding: 8px 11px; border-radius: 10px; font: var(--t-body); white-space: pre-wrap; overflow-wrap: anywhere; }
 .msg.me { align-self: flex-end; background: var(--sel); }
@@ -557,7 +562,7 @@ body.resizing { cursor: col-resize; user-select: none; }
       <button class="vbtn" data-view="unstar" id="vUnstar" hidden><span data-i18n="toUnstar"></span><span class="n" id="nUnstar"></span></button>
     </nav>
     <div class="side-head">
-      <h2 data-i18n="lists"></h2>
+      <h2><span data-i18n="lists"></span> <span id="listCap" class="cap"></span></h2>
       <button id="btnNewList" class="ghost small" data-i18n="newList"></button>
     </div>
     <ul id="lists" class="lists"></ul>
@@ -866,6 +871,7 @@ const STR = {
   chipRemoved: [l => `已移出${q(l)}，点击撤销`, l => `Removed from ${q(l)}; click to undo`],
   addOrRemove: ["加入或移出列表", "Add to or remove from lists"],
   nSelected: [n => `已选 ${n} 个`, n => `${n} selected`],
+  nSelectedHidden: [(n, m) => `已选 ${n} 个（其中 ${m} 个当前隐藏）`, (n, m) => `${n} selected (${m} hidden by filter)`],
   showing: [(a, b) => `显示 ${a} 个，共 ${b} 个`, (a, b) => `Showing ${a} of ${b}`],
   allLangs: ["全部语言", "All languages"], otherLang: ["其他", "Other"],
   langCount: [(k, n) => `${k}（${n}）`, (k, n) => `${k} (${n})`],
@@ -1043,6 +1049,10 @@ const STR = {
   kEsc: ["关闭弹层、对话框或取消选择", "Close a popover or dialog, or clear the selection"],
   kSubmit: ["在对话框中：保存，或跳到确认按钮", "In a dialog: save, or move to the confirm button"],
   kAppOnly: ["仅在 Starshelf App 中可用", "Only in the Starshelf app"],
+  listCapTitle: [(n, m) => `${n} 个列表，GitHub 最多允许 ${m} 个`, (n, m) => `${n} lists; GitHub allows at most ${m}`],
+  listCapFull: [m => `GitHub 最多允许 ${m} 个列表。请先删除一个列表，再新建。`,
+                m => `GitHub allows at most ${m} lists. Delete a list before you create a new one.`],
+  aiModel: [m => `模型：${m}`, m => `Model: ${m}`],
 };
 function t(key, ...args) {
   const pair = STR[key];
@@ -1064,9 +1074,10 @@ function applyStatic() {
 function tellApp() {
   try { window.webkit.messageHandlers.starshelf.postMessage({ lang: LANG }); } catch (_) {}
 }
+const IN_APP = !!(window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.starshelf);
 applyStatic();
 tellApp();
-if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.starshelf) document.documentElement.classList.add("in-app");
+if (IN_APP) document.documentElement.classList.add("in-app");
 
 const isTyping = () => { const a = document.activeElement; return a && (a.tagName === "INPUT" || a.tagName === "TEXTAREA" || a.tagName === "SELECT") && a.type !== "checkbox"; };
 
@@ -1120,6 +1131,13 @@ function loadState(json) {
 }
 const findList = key => S.lists.find(l => l.key === key);
 const alive = () => S.lists.filter(l => !l.deleted);
+const LIST_CAP = 32;                                   // GitHub allows at most 32 star lists
+const listsFull = () => alive().length >= LIST_CAP;
+const SORTS = ["starred", "name", "stars", "pushed"];
+const SORT_KEY = "sl-sort";
+function savedSort() { try { const v = localStorage.getItem(SORT_KEY); return SORTS.includes(v) ? v : "starred"; } catch (_) { return "starred"; } }
+S.sort = savedSort();
+$("#sort").value = S.sort;
 const colorOf = l => PALETTE[(l.color || 0) % PALETTE.length];
 
 // A list keeps its colour across reloads, renames and deletions of other lists (remembered in
@@ -1328,6 +1346,12 @@ function renderSide() {
   $("#vUnstar").hidden = !S.unstar.size;
   $("#nUnstar").textContent = S.unstar.size;
   document.querySelectorAll(".vbtn").forEach(b => b.classList.toggle("on", b.dataset.view === S.view));
+  const n = alive().length, cap = $("#listCap"), add = $("#btnNewList");
+  cap.textContent = `${n} / ${LIST_CAP}`;
+  cap.title = t("listCapTitle", n, LIST_CAP);
+  cap.classList.toggle("full", n >= LIST_CAP);
+  add.disabled = n >= LIST_CAP;
+  add.title = n >= LIST_CAP ? t("listCapFull", LIST_CAP) : "";
   const ul = $("#lists");
   ul.replaceChildren();
   if (!S.lists.length) ul.append(h("li", { class: "empty-side" }, t("noLists")));
@@ -1415,7 +1439,10 @@ function renderMain() {
   desc.title = desc.textContent;
   const ids = filtered();
   S.visible = ids;
-  for (const id of [...S.sel]) if (!ids.includes(id)) S.sel.delete(id);
+  // A search or filter only hides rows: the selection keeps them. It drops a repo that left this view
+  // (for example, removed from the list) or no longer exists after a refresh.
+  const inView = new Set(viewIds());
+  for (const id of [...S.sel]) if (!inView.has(id)) S.sel.delete(id);
   const rows = $("#rows");
   rows.replaceChildren();
   if (!ids.length) {
@@ -1497,14 +1524,15 @@ function renderSelection() {
     const cb = row.querySelector("input[type=checkbox]");
     if (cb) cb.checked = on;
   });
+  const shown = vis.filter(id => S.sel.has(id)).length, hidden = n - shown;
   const all = $("#selAll");
-  all.checked = n > 0 && n === vis.length;
-  all.indeterminate = n > 0 && n < vis.length;
+  all.checked = shown > 0 && shown === vis.length;
+  all.indeterminate = shown > 0 && shown < vis.length;
   all.disabled = !vis.length;
   $("#listhead").classList.toggle("has-sel", n > 0);
   $("#acts").hidden = n === 0;
   const total = viewIds().length;
-  $("#countLabel").textContent = n ? t("nSelected", n) : (vis.length === total ? t("nRepos", total) : t("showing", vis.length, total));
+  $("#countLabel").textContent = n ? (hidden ? t("nSelectedHidden", n, hidden) : t("nSelected", n)) : (vis.length === total ? t("nRepos", total) : t("showing", vis.length, total));
   const l = viewList();
   $("#bMove").hidden = !l || l.deleted;
   $("#bRemove").hidden = !l || l.deleted;
@@ -1631,6 +1659,7 @@ document.addEventListener("mousedown", e => {
 const LD = { key: null, ids: [], moveFrom: null, confirmDelete: false };
 function openListDialog(key, opts = {}) {
   const l = key ? findList(key) : null;
+  if (!l && listsFull()) { toast(t("listCapFull", LIST_CAP), false); return false; }
   Object.assign(LD, { key, ids: opts.ids || [], moveFrom: opts.moveFrom || null, confirmDelete: false });
   $("#ldTitle").textContent = l ? t("editList") : t("newList");
   $("#ldSave").textContent = l ? t("save") : t("create");
@@ -1702,6 +1731,7 @@ function undelete(key) {
   const l = findList(key);
   const clash = alive().find(x => x.name.toLowerCase() === l.name.toLowerCase());
   if (clash) { toast(t("undeleteClash", clash.name), false); return; }
+  if (listsFull()) { toast(t("listCapFull", LIST_CAP), false); return; }
   if (commit(() => { l.deleted = false; })) toast(t("restored", l.name));
 }
 
@@ -1809,11 +1839,17 @@ async function startApply(plan, deleteFirst, confirmUnstar) {
   const body = restore ? { restore: restore.file, fingerprint: plan.fingerprint }
     : { lists: layoutLists(), unstar: [...S.unstar], fingerprint: plan.fingerprint, delete_first: !!deleteFirst,
         confirm_unstar: !!confirmUnstar };
+  const before = S.job;
+  S.job = { status: "running", kind: restore ? "restore" : "apply", step: 0, total: 0 };   // until the server answers
+  renderTop();
   try {
     S.job = await api("POST", "/api/apply", body);
+    renderTop();
     renderProgress(S.job);
     startPolling();
   } catch (err) {
+    S.job = before;
+    renderTop();
     $("#rvBody").replaceChildren(h("h2", {}, t("cantStart")), h("p", { class: "errtext" }, err.message));
     $("#rvActions").replaceChildren(h("span", { class: "spacer" }), h("button", { onclick: () => $("#reviewDialog").close() }, t("close")));
   }
@@ -1991,7 +2027,11 @@ function renderChat() {
   if (!AI.status) note.append(t("checkingAI"));
   else if (!st || !st.available) note.append(h("div", { class: "warn" }, h("b", {}, t("aiNotReady")), (st && st.reason) || t("noAIOption"),
     st && (st.setup || []).length ? h("pre", { class: "setup" }, st.setup.join("\n")) : null));
-  else if (st.warning) note.append(h("div", { class: "warn" }, h("b", {}, t("securityNote")), st.warning));
+  else {
+    const meta = [st.model ? t("aiModel", st.model) : "", st.note || ""].filter(Boolean).join(" · ");
+    if (meta) note.append(h("div", { class: "chat-meta" }, meta));
+    if (st.warning) note.append(h("div", { class: "warn" }, h("b", {}, t("securityNote")), st.warning));
+  }
   const log = $("#chatLog");
   log.replaceChildren();
   const inHistory = CHAT.view !== "current";
@@ -2417,12 +2457,34 @@ $("#btnReview").addEventListener("click", () => {
 });
 $("#btnBackups").addEventListener("click", openBackups);
 
-$("#q").addEventListener("input", e => { S.q = e.target.value; renderMain(); });
+// Typing in the search box renders once the typing pauses (120 ms); clearing it renders at once.
+const SEARCH_DELAY = 120;
+let searchTimer = null;
+function cancelSearch() {   // #rows is aria-busy while a search waits to run
+  clearTimeout(searchTimer); searchTimer = null;
+  $("#rows").removeAttribute("aria-busy");
+}
+function flushSearch() {
+  if (searchTimer === null) return;
+  cancelSearch();
+  S.q = $("#q").value; renderMain();
+}
+$("#q").addEventListener("input", e => {
+  cancelSearch();
+  if (!e.target.value) { S.q = ""; renderMain(); return; }
+  $("#rows").setAttribute("aria-busy", "true");
+  searchTimer = setTimeout(flushSearch, SEARCH_DELAY);
+});
 $("#lang").addEventListener("change", e => { S.lang = e.target.value; renderMain(); });
-$("#sort").addEventListener("change", e => { S.sort = e.target.value; renderMain(); });
+$("#sort").addEventListener("change", e => {
+  S.sort = SORTS.includes(e.target.value) ? e.target.value : "starred";
+  try { localStorage.setItem(SORT_KEY, S.sort); } catch (_) {}
+  renderMain();
+});
 $("#changedOnly").addEventListener("change", e => { S.changedOnly = e.target.checked; renderMain(); });
 $("#selAll").addEventListener("change", e => {
-  if (e.target.checked) S.visible.forEach(id => S.sel.add(id)); else S.sel.clear();
+  flushSearch();
+  if (e.target.checked) S.visible.forEach(id => S.sel.add(id)); else S.visible.forEach(id => S.sel.delete(id));
   renderSelection();
 });
 $("#bAdd").addEventListener("click", e => openPicker(e.currentTarget, { mode: "add", ids: [...S.sel], title: t("addN", S.sel.size) }));
@@ -2511,7 +2573,6 @@ side.addEventListener("drop", e => {
 // One registry drives the key handler, the ⌘/ cheat sheet and (through window.starshelfCommand) the
 // macOS app's menus. "mod" is ⌘ on a Mac and Ctrl elsewhere. Bindings marked "app" are used only in
 // the Starshelf app: in a browser those keys belong to the browser (find, new window, tabs, reload).
-const IN_APP = !!(window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.starshelf);
 const IS_MAC = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent || "");
 const KEYS = [
   { id: "search.focus", group: "kGroupGeneral", label: "kSearch", keys: [{ mod: true, key: "f", app: true }, { key: "/" }] },
@@ -2575,7 +2636,10 @@ function toggleShortcuts() {
 
 const COMMANDS = {
   "search.focus": () => { $("#q").focus(); $("#q").select(); return "ok"; },
-  "list.new": () => { if (jobRunning()) return "blocked"; openListDialog(null, { ids: [...S.sel] }); return "ok"; },
+  "list.new": () => {
+    if (jobRunning()) return "blocked";
+    return openListDialog(null, { ids: [...S.sel] }) === false ? "blocked" : "ok";
+  },
   "draft.preview": () => {
     if (jobRunning()) { $("#reviewDialog").showModal(); renderProgress(S.job); return "ok"; }
     if (!summary().total) return "blocked";
@@ -2591,7 +2655,7 @@ const COMMANDS = {
   "draft.discard": () => { if (jobRunning() || !summary().total) return "blocked"; $("#btnDiscard").click(); return "ok"; },
   "edit.undo": () => { if (!S.undo.length) return "blocked"; undo(); return "ok"; },
   "edit.redo": () => { if (!S.redo.length) return "blocked"; redo(); return "ok"; },
-  "edit.selectAll": () => { S.visible.forEach(id => S.sel.add(id)); renderSelection(); return "ok"; },
+  "edit.selectAll": () => { flushSearch(); S.visible.forEach(id => S.sel.add(id)); renderSelection(); return "ok"; },
   "view.all": () => { setView("all"); return "ok"; },
   "view.none": () => { setView("none"); return "ok"; },
   "view.unstar": () => { if (!S.unstar.size) return "blocked"; setView("unstar"); return "ok"; },
@@ -2626,7 +2690,7 @@ function escLayer(e) {
   const a = document.activeElement, q = $("#q");
   if (a === q) {
     e.preventDefault();
-    if (q.value) { q.value = ""; S.q = ""; renderMain(); } else q.blur();
+    if (q.value) { cancelSearch(); q.value = ""; S.q = ""; renderMain(); } else q.blur();
     return;
   }
   if (CHAT.open && $("#chat").contains(a)) { e.preventDefault(); toggleChat(false); $("#btnChat").focus(); return; }
@@ -2667,7 +2731,7 @@ function renderKeys() {
   for (const group of ["kGroupGeneral", "kGroupView", "kGroupEdit", "kGroupDialogs"]) {
     body.append(h("h3", {}, t(group)));
     for (const k of KEYS.filter(x => x.group === group)) {
-      const appOnly = !IN_APP && k.keys.some(b => b.app);
+      const appOnly = !IN_APP && k.keys.every(b => b.app);
       body.append(h("div", { class: "krow", dataset: { id: k.id } },
         h("span", { class: "klabel" }, t(k.label)),
         appOnly ? h("span", { class: "kapp" }, t("kAppOnly")) : null,
@@ -2691,7 +2755,7 @@ function reportState() {
       window.webkit.messageHandlers.starshelf.postMessage({ state: {
         v: 1, ready, canUndo: S.undo.length > 0, canRedo: S.redo.length > 0,
         changes: ready ? summary().total : 0, running: jobRunning(), modal: modal(), chatOpen: !!CHAT.open,
-        view, hasUnstar: S.unstar.size > 0, typing: !!isTyping(),
+        view, hasUnstar: S.unstar.size > 0, typing: !!isTyping(), listsFull: ready && listsFull(),
       } });
     } catch (_) {}
   });
