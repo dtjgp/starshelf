@@ -30,9 +30,11 @@ Ask the owner before each of these. Tests never do them.
 ## Architecture invariants (do not break)
 
 - **GraphQL operations** (checked against GitHub's public schema): queries
-  `viewer.starredRepositories`, `viewer.lists`, `node(id){... on UserList{items}}`; mutations
-  `createUserList`, `updateUserList`, `deleteUserList`, `updateUserListsForItem`, `addStar`,
-  `removeStar`. `UserListItems` is a union of `Repository` only.
+  `viewer.starredRepositories` (including `repositoryTopics(first: 10)`), `viewer.lists`,
+  `node(id){... on UserList{items}}`; mutations `createUserList`, `updateUserList`,
+  `deleteUserList`, `updateUserListsForItem`, `addStar`, `removeStar`. `UserListItems` is a union
+  of `Repository` only. `RepoInfo.topics` defaults to `[]` so pre-topics snapshots still load and
+  restore cleanly.
 - **`updateUserListsForItem` sets the COMPLETE set of lists for a repo** (it does not append). The
   planner always sends the full target set; otherwise memberships in untouched lists are wiped.
 - **Never unstar, except what the user marked.** Only repos under `unstar:` (layout) or marked
@@ -66,9 +68,13 @@ Ask the owner before each of these. Tests never do them.
   Uses a transparent unified titlebar (`StarshelfPanel` dynamic colour synced with `--panel` and
   `showPage`), origin-checked `WKScriptMessageHandler` (`starshelf`), whitelisted
   `callAsyncJavaScript` command bridge (`window.starshelfCommand`) driving native `NSMenu` items
-  (`⌘R` refreshes from GitHub; `⌥⌘R` reloads the WebView; `⌘↩` in preview only focuses Apply), and
-  the Plan A "Cobalt Glass Shelf" icon (`AppIcon.icns` + macOS 26 layered `AppIcon.icon`).
-- **AI assistant** (`star_lists_ai.py`, `GET/POST /api/chat`): one turn runs in the background.
+  (`⌘R` refreshes from GitHub; `⌥⌘R` reloads the WebView; `⌘↩` in preview only focuses Apply),
+  syncs `window.isDocumentEdited` and `NSApp.dockTile.badgeLabel` with `pageState.changes`, and
+  uses the Plan A "Cobalt Glass Shelf" icon (`AppIcon.icns` + macOS 26 layered `AppIcon.icon`).
+- **AI assistant** (`star_lists_ai.py`, `GET/POST /api/chat`, `POST /api/chat/cancel`): one
+  cancelable turn runs in the background (concurrent `POST /api/chat` returns HTTP 409; Stop
+  terminates the child process group cleanly and never mutates the draft; backend status probes run
+  in parallel behind `App._backends_lock` with startup warm-up).
   Backends (in default order):
   - `claude-code`: `claude -p` with `--tools ""`, `--strict-mcp-config`, `--setting-sources project`,
     stdin prompt, empty temp cwd. The child env drops `ANTHROPIC_*` keys and parent-session vars
@@ -84,8 +90,11 @@ Ask the owner before each of these. Tests never do them.
     billing guard on `~/.gemini/antigravity-cli/settings.json`; uses an allowlisted child env and
     session-only deny-all `permissions.deny` + `toolPermission: "strict"`, and shows a bilingual
     prompt-injection warning because terminal sandbox ≠ global read-only.
-  The AI sees ids `r1…` / `L1…` only; `interpret_chat()` maps them back and drops invalid steps.
-  The page applies the operations to the draft as ONE undoable edit and never writes to GitHub.
+  The AI sees ids `r1…` / `L1…` only (plus up to 5 normalized repo topics); `interpret_chat()` maps
+  them back and drops invalid steps. Routine turns (`<15` affected repos and no `unstar` /
+  `delete_list`) apply to the draft as ONE undoable edit; high-impact turns (`≥15` repos or any
+  `unstar` / `delete_list`) stage dry-run change cards with **Apply to draft** / **Discard** first.
+  Applied cards also support jump-to-repo and per-list partial undo. AI never writes to GitHub.
 
 ## Decisions already made
 
