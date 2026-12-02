@@ -23,6 +23,9 @@ repositories at once — in a local web page, a small macOS app, or from the com
 - **Never unstars by accident.** Only repositories you explicitly mark *Unstar* lose their star:
   they are listed separately in the preview, you must tick a confirmation box, and the star is
   removed as the very last step. A later restore stars them again (with a new star date).
+- **Search across names, descriptions and GitHub topics.** Filter with free text or composable
+  prefixes (`lang:python`, `in:EdgeAI`, `in:"LLM related"`, `-in:any`, `archived`, `pushed:<2024`),
+  while keeping selected repositories across searches for bulk edits.
 - **Optional AI assistant.** Chat with an AI in a side panel ("move the quant repos to Finance",
   "split FunProjects into three lists") — each answer edits the draft as one undoable step. AI only
   ever changes the draft. It runs through your local **Claude Code**, **Codex** or **Antigravity**
@@ -94,8 +97,11 @@ from a single move to a complete new layout. It asks back when a request is uncl
 
 - Each answer is a short note (with **bold** and bullet lists where useful) plus **change cards**:
   one row per list with `+N` / `−N` tags, new / renamed / deleted lists and the unstar marks; open a
-  row to see which repositories moved, click the list name to jump to it.
-- Every answer is one step in your draft: undo it from the message or with the normal undo.
+  row to click any repository and jump straight to it, click the list name to filter to it, or undo
+  just that list's changes.
+- Routine edits apply to the draft as one undoable step; high-impact turns (15+ repositories, or any
+  `unstar` / `delete_list`) preview their change cards first with **Apply to draft** / **Discard**.
+  Running turns can be cancelled any time with **Stop**.
 - **New chat** starts a new topic: earlier messages stay visible but are no longer sent
   to the AI. A note under the input says how many recent messages the AI is using.
 - After you apply to GitHub or refresh, the conversation is archived. **History** lists the last
