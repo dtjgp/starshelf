@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import time
@@ -209,12 +210,484 @@ try:
     os.environ.pop("CLAUDE_CODE_SESSION_ID"); os.environ.pop("CLAUDECODE")
     check("parent Claude session variables are not passed on", "CLAUDE_CODE_SESSION_ID" not in env and "CLAUDECODE" not in env
           and "ANTHROPIC_API_KEY" not in env)
-    check("only subscription backends: Claude Code, then Codex", [b.id for b in ai.default_backends()] == ["claude-code", "codex"])
+    check("only subscription backends: Claude Code, then Codex, then Antigravity",
+          [b.id for b in ai.default_backends()] == ["claude-code", "codex", "antigravity"])
 finally:
     for k, v in saved_env.items():
         os.environ.pop(k, None)
         if v is not None:
             os.environ[k] = v
+
+# --------------------------------------------------------------------------- 2b. Antigravity backend (fake agy executable)
+# The fake reads its mode from a file: the agy child environment is an allowlist, so FAKE_MODE would not reach it.
+agy_dir = Path(tempfile.mkdtemp(prefix="sl_agy_"))
+AGY_LOG, AGY_MODE = agy_dir / "calls.jsonl", agy_dir / "mode"
+AGY_HOME = agy_dir / "home"
+(AGY_HOME / ".local/bin").mkdir(parents=True)
+LEAK_MARK = "LEAK-MARK-42"
+AGY_SENTINELS = ("GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_GENAI_USE_VERTEXAI",
+                 "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION", "ANTIGRAVITY_SESSION_ID", "AGY_TOKEN", "GCLOUD_PROJECT",
+                 "CLOUDSDK_CONFIG", "VERTEX_LOCATION", "GH_TOKEN", "GITHUB_TOKEN", "OPENAI_API_KEY", "ANTHROPIC_API_KEY",
+                 "CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CODEX_HOME", "MY_SERVICE_SECRET", "SOME_PASSWORD",
+                 "STARSHELF_UNKNOWN_VAR", "XDG_API_KEY", "XDG_SECRET_TOKEN")
+FAKE_AGY = r'''#!@PY@
+import json, os, sys, time
+args = sys.argv[1:]
+mode = open(@MODE@).read().strip() if os.path.exists(@MODE@) else ""
+SENT = @SENT@
+LEAK_MARK = @MARK@
+def record(entry):
+    entry.update({"env_leaks": [k for k in SENT if k in os.environ],
+                  "path0": os.environ.get("PATH", "").split(os.pathsep)[0], "home": os.environ.get("HOME"),
+                  "lang": os.environ.get("LANG"), "no_proxy": os.environ.get("NO_PROXY"), "lc_all": os.environ.get("LC_ALL"), "tmpdir": "TMPDIR" in os.environ,
+                  "cwd": os.getcwd(), "cwd_files": sorted(os.listdir(os.getcwd()))})
+    with open(@LOG@, "a") as f:
+        f.write(json.dumps(entry) + "\n")
+if args[:1] == ["usage"]:
+    record({"kind": "usage", "args": args, "stdin": sys.stdin.read()})
+    if mode == "usage_slow":
+        time.sleep(5)
+    if mode == "unauth":
+        print("Error: authentication required. Please sign in. " + LEAK_MARK, file=sys.stderr); sys.exit(1)
+    if mode == "usage_rc":
+        print("network unreachable " + LEAK_MARK, file=sys.stderr); sys.exit(3)
+    if mode == "usage_garbage":
+        print("not json " + LEAK_MARK); sys.exit(0)
+    if mode == "usage_list":
+        print("[]"); sys.exit(0)
+    good = {"conversation_id": "c", "status": "SUCCESS", "response": LEAK_MARK, "duration_seconds": 0, "num_turns": 0,
+            "usage": {"input_tokens": 0, "output_tokens": 0, "thinking_tokens": 0, "cache_read_tokens": 0, "total_tokens": 0},
+            "command": {"name": "usage", "data": {"description": LEAK_MARK, "groups": [{"name": "g", "description": LEAK_MARK,
+                        "buckets": [{"id": "b", "name": "n", "description": "", "window": "5h",
+                                     "remaining_fraction": 0.5, "reset_time": "t"}]}]}}}
+    if mode == "usage_status":
+        good["status"] = "ERROR"
+    elif mode == "usage_cmd":
+        good["command"]["name"] = "models"
+    elif mode == "usage_empty":
+        good["command"]["data"]["groups"] = []
+    elif mode == "usage_nodata":
+        good["command"]["data"] = "x"
+    elif mode == "usage_badgroup":
+        good["command"]["data"]["groups"] = ["x"]
+    print(json.dumps(good)); sys.exit(0)
+stdin = sys.stdin.read()
+def opt(name):
+    return args[args.index(name) + 1] if name in args else None
+def content(path):
+    return open(path).read() if path and os.path.isfile(path) else None
+record({"kind": "turn", "args": args, "stdin": stdin, "schema_path": opt("--json-schema"),
+        "settings_path": opt("--settings"), "schema": content(opt("--json-schema")),
+        "settings": content(opt("--settings"))})
+# Like the real agy: every stdin line must be an NDJSON message with "event": "user".
+for line in stdin.splitlines():
+    try:
+        msg = json.loads(line)
+    except ValueError:
+        print("error: stream input is not valid JSON", file=sys.stderr); sys.exit(1)
+    if not isinstance(msg, dict) or "event" not in msg:
+        print('error: stream input message is missing the "event" field', file=sys.stderr); sys.exit(1)
+    if msg["event"] != "user" or not isinstance((msg.get("message") or {}).get("content"), str):
+        print("error: unsupported stream input message", file=sys.stderr); sys.exit(1)
+def emit(ev):
+    print(json.dumps(ev, ensure_ascii=False), flush=True)
+B = {"to": "", "name": "", "description": ""}
+answer = {"reply": "已把 r1 加进 L2", "operations": [{**B, "op": "add", "repos": ["r1", "r999"], "list": "L2"}]}
+# Real agy event shapes: {"event": ..., <event name>: {...}}; the result envelope is nested.
+env = {"conversation_id": "c", "status": "SUCCESS", "response": json.dumps(answer), "duration_seconds": 3,
+       "num_turns": 1, "structured_output": answer, "json_schema": {},
+       "usage": {"input_tokens": 1200, "output_tokens": 80, "thinking_tokens": 500, "cache_read_tokens": 300,
+                 "total_tokens": 2080}}
+result = {"event": "result", "result": env}
+emit({"event": "init", "conversation_id": "c", "init": {}})
+emit({"event": "step_update", "step_update": {"status": "running"}})
+if mode == "slow":
+    time.sleep(5)
+if mode == "response_only":
+    env.pop("structured_output"); env["response"] = json.dumps({"reply": "from response", "operations": []})
+elif mode == "legacy_type":        # the old guess: "type" instead of "event"
+    result = {"type": "result", "result": env}
+elif mode == "legacy_type_flat":
+    result = {"type": "result", **env}
+elif mode == "flat":               # "event": "result" without the nested result object
+    result = {"event": "result", **env}
+elif mode == "status_error":
+    env["status"] = "ERROR"; env["response"] = LEAK_MARK
+elif mode == "rc_nonzero":
+    emit(result); print(LEAK_MARK, file=sys.stderr); sys.exit(1)
+elif mode == "malformed":
+    print("garbage " + LEAK_MARK)
+elif mode == "no_result":
+    print(LEAK_MARK, file=sys.stderr); sys.exit(0)
+elif mode == "two_results":
+    emit(result)
+elif mode == "non_object":
+    env.pop("structured_output"); env["response"] = "[1, 2]"
+elif mode == "bad_response":
+    env.pop("structured_output"); env["response"] = "not json " + LEAK_MARK
+elif mode == "structured_non_dict":
+    env["structured_output"] = [1]
+elif mode == "bad_usage":
+    env["usage"] = {"input_tokens": "x", "output_tokens": -5}
+elif mode == "bool_usage":
+    env["usage"] = {"input_tokens": True, "output_tokens": False}
+elif mode == "no_usage":
+    env.pop("usage")
+emit(result)
+'''
+FAKE_AGY = (FAKE_AGY.replace("@PY@", sys.executable).replace("@MODE@", repr(str(AGY_MODE)))
+            .replace("@LOG@", repr(str(AGY_LOG))).replace("@SENT@", repr(AGY_SENTINELS)).replace("@MARK@", repr(LEAK_MARK)))
+AGY_BIN = bindir / "agy"
+for path in (AGY_BIN, AGY_HOME / ".local/bin/agy"):
+    path.write_text(FAKE_AGY)
+    path.chmod(0o755)
+NOT_EXEC = agy_dir / "agy-not-executable"
+NOT_EXEC.write_text(FAKE_AGY)
+NOT_EXEC.chmod(0o644)
+BROKEN = agy_dir / "agy-broken"          # executable, but the interpreter does not exist -> OSError when started
+BROKEN.write_text("#!/nonexistent/interpreter\n")
+BROKEN.chmod(0o755)
+AGY_SETTINGS = AGY_HOME / ".gemini/antigravity-cli/settings.json"
+
+
+def agy_mode(mode: str) -> None:
+    AGY_MODE.write_text(mode)
+
+
+def agy_log(kind: str) -> list[dict[str, Any]]:
+    return [c for c in ([json.loads(l) for l in AGY_LOG.read_text().splitlines()] if AGY_LOG.exists() else [])
+            if c["kind"] == kind]
+
+
+def agy_fails(fn: Any, text: str) -> tuple[bool, str]:
+    """(raised AIError containing text and no secret, message)."""
+    try:
+        fn()
+    except ai.AIError as exc:
+        msg = str(exc)
+        return text in msg and LEAK_MARK not in msg, msg
+    return False, "no error"
+
+
+EXPECTED_SETTINGS = {"agentMode": "", "toolPermission": "strict", "allowNonWorkspaceAccess": False,
+                     "enableTerminalSandbox": True, "useG1Credits": False, "modelProvider": "",
+                     "permissions": {"deny": ["command(*)", "read_file(*)", "write_file(*)", "edit_file(*)", "mcp(*)"]}}
+FORBIDDEN_FLAGS = {"-p", "--print", "--prompt", "--dangerously-skip-permissions", "--mode", "--add-dir", "--continue",
+                   "-c", "--conversation", "--resume", "-r", "--remote-agent", "--remote-control", "--project",
+                   "--new-project", "--prompt-interactive", "-i", "--agent"}
+agy_keys = ("STAR_LISTS_AGY_BIN", "STAR_LISTS_AGY_MODEL", "STAR_LISTS_CLAUDE_BIN", "STAR_LISTS_CODEX_BIN", "HOME", "PATH",
+            "LANG", "LC_ALL", "TMPDIR", "NO_PROXY") + AGY_SENTINELS
+saved_env = {k: os.environ.get(k) for k in agy_keys}
+real_time = ai.time
+try:
+    os.environ.update({k: LEAK_MARK for k in AGY_SENTINELS})
+    os.environ.update({"HOME": str(AGY_HOME), "LANG": "zh_CN.UTF-8", "LC_ALL": "zh_CN.UTF-8",
+                       "TMPDIR": tempfile.gettempdir(), "STAR_LISTS_AGY_BIN": str(AGY_BIN), "NO_PROXY": "localhost"})
+    os.environ.pop("STAR_LISTS_AGY_MODEL", None)
+    agy_mode("")
+
+    # -- model and binary discovery
+    check("agy: id, default model", ai.AntigravitySuggester.id == "antigravity"
+          and ai.AntigravitySuggester().model == "gemini-4-neon-high" == ai.AGY_DEFAULT_MODEL)
+    os.environ["STAR_LISTS_AGY_MODEL"] = "gemini-4-carbon-medium"
+    check("agy: STAR_LISTS_AGY_MODEL overrides the default, the constructor overrides both",
+          ai.AntigravitySuggester().model == "gemini-4-carbon-medium"
+          and ai.AntigravitySuggester(model="gemini-4-hydrogen-low").model == "gemini-4-hydrogen-low")
+    os.environ["STAR_LISTS_AGY_MODEL"] = ""
+    check("agy: empty model variable means the default", ai.AntigravitySuggester().model == "gemini-4-neon-high")
+    os.environ.pop("STAR_LISTS_AGY_MODEL")
+    check("agy: STAR_LISTS_AGY_BIN override is used", ai.find_cli("agy", "STAR_LISTS_AGY_BIN") == str(AGY_BIN))
+    for label, bad in (("missing file", agy_dir / "nope"), ("not executable", NOT_EXEC), ("directory", agy_dir)):
+        os.environ["STAR_LISTS_AGY_BIN"] = str(bad)
+        st = ai.AntigravitySuggester().status()
+        check(f"agy: invalid override ({label}) is unavailable, no silent fallback",
+              ai.find_cli("agy", "STAR_LISTS_AGY_BIN") is None and not st["available"]
+              and st["reason"] == "没有找到 Antigravity（agy 命令）。" and any("agy" in x for x in st["setup"]), str(st))
+    os.environ["STAR_LISTS_CLAUDE_BIN"] = str(agy_dir)
+    check("claude-code: a directory override is not a CLI either", ai.find_cli("claude", "STAR_LISTS_CLAUDE_BIN") is None)
+    os.environ.pop("STAR_LISTS_CLAUDE_BIN")
+    os.environ.pop("STAR_LISTS_AGY_BIN")
+    os.environ["PATH"] = "/usr/bin:/bin"   # what an app started from Finder gets
+    found = ai.find_cli("agy", "STAR_LISTS_AGY_BIN")
+    st = ai.AntigravitySuggester().status()
+    check("agy: Finder's short PATH still finds ~/.local/bin/agy", found == str(AGY_HOME / ".local/bin/agy")
+          and st["available"], f"{found} {st}")
+    os.environ["PATH"] = saved_env["PATH"] or "/usr/bin:/bin"
+    os.environ["STAR_LISTS_AGY_BIN"] = str(AGY_BIN)
+
+    # -- quota-free status check
+    if AGY_LOG.exists():
+        AGY_LOG.unlink()
+    st = ai.AntigravitySuggester().status()
+    u = agy_log("usage")
+    check("agy: signed in -> available, label/provider/model", st["available"] and st["id"] == "antigravity"
+          and st["label"] == "Antigravity" and st["provider"] == "Google" and st["model"] == "gemini-4-neon-high"
+          and st["reason"] == "" and st["setup"] == [], str(st))
+    check("agy: status runs only `agy usage --json`, never a model turn", len(u) == 1 and u[0]["args"] == ["usage", "--json"]
+          and not agy_log("turn"), str(u))
+    check("agy: status check gets no stdin, an empty temp folder and a clean environment",
+          u[0]["stdin"] == "" and "starshelf-ai-" in u[0]["cwd"] and u[0]["cwd_files"] == []
+          and u[0]["env_leaks"] == [] and u[0]["path0"] == str(bindir) and u[0]["home"] == str(AGY_HOME), str(u[0]))
+    check("agy: status timeout is short", ai.AntigravitySuggester.STATUS_TIMEOUT == 10)
+    check("agy: note about plan usage, warning about tools / MCP / sandbox", "Antigravity 账号" in st["note"]
+          and "无法确认" in st["warning"] and "MCP" in st["warning"] and "终端沙箱" in st["warning"]
+          and "只读" in st["warning"] and "Claude Code" in st["warning"] and LEAK_MARK not in json.dumps(st), str(st))
+    agy_mode("unauth")
+    st = ai.AntigravitySuggester().status()
+    check("agy: explicit 'authentication required' -> not signed in, with sign-in steps",
+          not st["available"] and st["reason"] == "Antigravity 还没有登录。" and any("agy" in x for x in st["setup"])
+          and LEAK_MARK not in json.dumps(st), str(st))
+    for mode in ("usage_rc", "usage_status", "usage_garbage", "usage_list", "usage_cmd", "usage_empty", "usage_nodata",
+                 "usage_badgroup", "usage_slow"):
+        agy_mode(mode)
+        s = ai.AntigravitySuggester()
+        s.STATUS_TIMEOUT = 0.5
+        st = s.status()
+        check(f"agy: {mode} -> cannot verify sign-in (not 'not signed in')", not st["available"]
+              and st["reason"] == "无法确认 Antigravity 的登录状态。" and "agy usage --json" in "\n".join(st["setup"])
+              and LEAK_MARK not in json.dumps(st), str(st))
+    agy_mode("")
+    os.environ["STAR_LISTS_AGY_BIN"] = str(BROKEN)
+    st = ai.AntigravitySuggester().status()
+    check("agy: a CLI that cannot start -> cannot verify sign-in", not st["available"]
+          and st["reason"] == "无法确认 Antigravity 的登录状态。", str(st))
+    os.environ["STAR_LISTS_AGY_BIN"] = str(AGY_BIN)
+
+    # -- billing guard (user settings: only key names / types are looked at)
+    AGY_SETTINGS.parent.mkdir(parents=True)
+    for label, text in (("modelProvider", json.dumps({"modelProvider": "vertex-" + LEAK_MARK})),
+                        ("customModelsConfig", json.dumps({"customModelsConfig": {"x": LEAK_MARK}})),
+                        ("gcp", json.dumps({"gcp": {"project": LEAK_MARK}})), ("malformed", "{" + LEAK_MARK),
+                        ("not an object", "[]")):
+        AGY_SETTINGS.write_text(text)
+        st = ai.AntigravitySuggester().status()
+        check(f"agy: user settings with {label} -> cannot verify plan quota", not st["available"]
+              and st["reason"] == "无法确认 Antigravity 使用的是订阅额度。" and LEAK_MARK not in json.dumps(st), str(st))
+    n_turns = len(agy_log("turn"))
+    for label, text in (("modelProvider", json.dumps({"modelProvider": "vertex-" + LEAK_MARK})),
+                        ("customModelsConfig", json.dumps({"customModelsConfig": {"x": LEAK_MARK}})),
+                        ("gcp", json.dumps({"gcp": {"project": LEAK_MARK}})), ("malformed", "{" + LEAK_MARK),
+                        ("not an object", "[]"), ("unreadable", json.dumps({"model": "x"}))):
+        AGY_SETTINGS.write_text(text)
+        if label == "unreadable":
+            AGY_SETTINGS.chmod(0o000)
+        ok, msg = agy_fails(lambda: ai.AntigravitySuggester().complete(P), "无法确认 Antigravity 使用的是订阅额度。")
+        AGY_SETTINGS.chmod(0o644)
+        check(f"agy: a chat turn re-checks billing ({label}) and never starts agy", ok
+              and len(agy_log("turn")) == n_turns, msg)
+    AGY_SETTINGS.write_text(json.dumps({"model": "gemini-4-neon-medium", "trustedWorkspaces": [], "modelProvider": ""}))
+    check("agy: ordinary user settings are fine", ai.AntigravitySuggester().status()["available"])
+
+    # -- status cache: 60 s per language, failures too (fake clock, no waiting)
+    clock = [1000.0]
+
+    class FakeTime:
+        @staticmethod
+        def time() -> float:
+            return clock[0]
+
+    ai.time = FakeTime  # type: ignore[assignment]
+    n0 = len(agy_log("usage"))
+    s = ai.AntigravitySuggester()
+    s.status(); s.status()
+    check("agy: status cached for a minute", len(agy_log("usage")) == n0 + 1)
+    sl.set_lang("en")
+    st_en = s.status()
+    sl.set_lang("zh")
+    s.status()
+    check("agy: cache is per language; switching back reuses it", len(agy_log("usage")) == n0 + 2
+          and "Uses your signed-in Antigravity account" in st_en["note"])
+    clock[0] += ai.STATUS_TTL + 1
+    s.status()
+    check("agy: cache expires after the TTL", len(agy_log("usage")) == n0 + 3)
+    agy_mode("unauth")
+    s = ai.AntigravitySuggester()
+    s.status(); s.status()
+    check("agy: a failed check is cached too", len(agy_log("usage")) == n0 + 4)
+    ai.time = real_time
+    agy_mode("")
+
+    # -- one chat turn
+    s = ai.AntigravitySuggester()
+    data, usage = s.complete(P)
+    t = agy_log("turn")[-1]
+    a = t["args"]
+    check("agy: stream-json in and out, schema file, model, no redundant --effort",
+          a[:4] == ["--input-format", "stream-json", "--output-format", "stream-json"]
+          and json.loads(t["schema"]) == ai.CHAT_SCHEMA and a[a.index("--model") + 1] == "gemini-4-neon-high"
+          and "--effort" not in a, str(a))
+    check("agy: slash commands off, terminal sandbox on, print timeout below ours",
+          "--disable-slash-commands" in a and "--sandbox" in a and a[a.index("--sandbox") + 1].startswith("--")
+          and a[a.index("--print-timeout") + 1] == "14m" == ai.AGY_PRINT_TIMEOUT, str(a))
+    check("agy: session settings deny every tool, strict, no credits, no API provider",
+          json.loads(t["settings"]) == EXPECTED_SETTINGS, str(t["settings"]))
+    check("agy: no dangerous, resume, remote or extra-folder flags", not (FORBIDDEN_FLAGS & set(a)), str(a))
+    check("agy: repo text never in argv", not any("alice/repo" in x or "Starshelf" in x for x in a))
+    lines = t["stdin"].splitlines()
+    ev = json.loads(lines[0]) if lines else {}
+    check("agy: stdin is one NDJSON user event with preface, system prompt and request",
+          len(lines) == 1 and ev.get("event") == "user" and "type" not in ev
+          and ev.get("message", {}).get("content") == ai.AntigravitySuggester.PREFACE + P.system + "\n\n" + P.user
+          and "把它们移到 Tools" in ev["message"]["content"], t["stdin"][:300])
+    check("agy: runs in an empty temp folder; schema/settings outside it; all removed afterwards",
+          "starshelf-ai-" in t["cwd"] and t["cwd_files"] == [] and not t["schema_path"].startswith(t["cwd"] + os.sep)
+          and not os.path.exists(t["cwd"]) and not os.path.exists(t["schema_path"])
+          and not os.path.exists(t["settings_path"]), str(t["cwd"]))
+    check("agy: clean environment (keys, cloud, GitHub, parent sessions, unknown vars); PATH, HOME, locale kept",
+          t["env_leaks"] == [] and t["path0"] == str(bindir) and t["home"] == str(AGY_HOME)
+          and t["lang"] == "zh_CN.UTF-8" and t["lc_all"] == "zh_CN.UTF-8" and t["tmpdir"], str(t))
+    env = ai.agy_env(str(AGY_BIN))
+    check("agy: secret-named XDG_* variables dropped, allowlisted proxy settings kept",
+          "XDG_API_KEY" not in env and "XDG_SECRET_TOKEN" not in env and env.get("NO_PROXY") == "localhost"
+          and t["no_proxy"] == "localhost", str(sorted(env)))
+    check("agy: parent environment unchanged", os.environ["GEMINI_API_KEY"] == LEAK_MARK and os.environ["HOME"] == str(AGY_HOME))
+    env = ai.cli_env(str(bindir / "claude"), ai.ClaudeCodeSuggester.DROP_ENV)
+    check("agy: Claude Code / Codex environment contract unchanged", "ANTHROPIC_API_KEY" not in env
+          and "CLAUDECODE" not in env and "STARSHELF_UNKNOWN_VAR" in env
+          and "OPENAI_API_KEY" not in ai.cli_env(str(bindir / "codex"), ai.CodexSuggester.DROP_ENV))
+    check("agy: structured_output answer, usage without double counting", data["reply"] == "已把 r1 加进 L2"
+          and usage == {"backend": "antigravity", "model": "gemini-4-neon-high", "input_tokens": 1200, "output_tokens": 80},
+          str(usage))
+    ai.AntigravitySuggester(model="gemini-4-custom").complete(P)
+    a = agy_log("turn")[-1]["args"]
+    check("agy: model without an effort suffix gets --effort medium", a[a.index("--effort") + 1] == "medium"
+          and a[a.index("--model") + 1] == "gemini-4-custom", str(a))
+    ai.AntigravitySuggester(model="gemini-4-custom", effort="high").complete(P)
+    a = agy_log("turn")[-1]["args"]
+    check("agy: chosen effort passed when the model has no suffix", a[a.index("--effort") + 1] == "high")
+    for m in ("gemini-4-neon-low", "gemini-4-x-medium", "gemini-4-x-xhigh", "claude-opus-5-5-max"):
+        ai.AntigravitySuggester(model=m).complete(P)
+        a = agy_log("turn")[-1]["args"]
+        check(f"agy: {m} already names its effort -> no --effort", "--effort" not in a, str(a))
+    agy_mode("response_only")
+    check("agy: falls back to JSON in response", s.complete(P)[0] == {"reply": "from response", "operations": []})
+    probe = subprocess.run([str(AGY_BIN), "--input-format", "stream-json", "--output-format", "stream-json"],
+                           input=json.dumps({"type": "user", "message": {"content": "hi"}}) + "\n",
+                           capture_output=True, text=True, cwd=tempfile.gettempdir())
+    check("fake agy: like the real one, rejects a stdin message without \"event\"", probe.returncode == 1
+          and 'missing the "event" field' in probe.stderr and probe.stdout == "", probe.stderr)
+    for mode in ("legacy_type", "legacy_type_flat", "flat"):
+        agy_mode(mode)
+        ok, msg = agy_fails(lambda: s.complete(P), "Antigravity 没有返回有效结果（退出码 0）。")
+        check(f"agy: {mode} result event is not accepted (needs \"event\": \"result\" with a result object)", ok, msg)
+    for mode in ("bad_usage", "bool_usage", "no_usage"):
+        agy_mode(mode)
+        check(f"agy: {mode} -> no invented token counts", s.complete(P)[1] == {"backend": "antigravity",
+                                                                             "model": "gemini-4-neon-high"})
+    for mode, text in (("status_error", "Antigravity 没有完成（退出码 0）。"), ("rc_nonzero", "Antigravity 没有完成（退出码 1）。"),
+                       ("malformed", "Antigravity 没有返回有效结果（退出码 0）。"),
+                       ("no_result", "Antigravity 没有返回有效结果（退出码 0）。"),
+                       ("two_results", "Antigravity 没有返回有效结果（退出码 0）。"),
+                       ("non_object", "Antigravity 返回的内容不是有效的 JSON，请重试。"),
+                       ("bad_response", "Antigravity 返回的内容不是有效的 JSON，请重试。"),
+                       ("structured_non_dict", "Antigravity 返回的内容不是有效的 JSON，请重试。")):
+        agy_mode(mode)
+        ok, msg = agy_fails(lambda: s.complete(P), text)
+        check(f"agy: {mode} -> fixed error, no raw output", ok, msg)
+    agy_mode("slow")
+    slow = ai.AntigravitySuggester()
+    slow.timeout = 0.5
+    ok, msg = agy_fails(lambda: slow.complete(P), "Antigravity")
+    check("agy: timeout -> error", ok and "没有完成" in msg, msg)
+    agy_mode("")
+    os.environ["STAR_LISTS_AGY_BIN"] = str(BROKEN)
+    ok, msg = agy_fails(lambda: ai.AntigravitySuggester().complete(P), "无法启动 Antigravity（agy 命令）。")
+    check("agy: CLI that cannot start -> error", ok, msg)
+    os.environ["STAR_LISTS_AGY_BIN"] = str(agy_dir / "nope")
+    ok, msg = agy_fails(lambda: ai.AntigravitySuggester().complete(P), "没有找到 Antigravity（agy 命令）。")
+    check("agy: missing CLI -> error", ok, msg)
+    os.environ["STAR_LISTS_AGY_BIN"] = str(AGY_BIN)
+
+    # -- English messages
+    sl.set_lang("en")
+    st = ai.AntigravitySuggester().status()
+    check("agy en: note and warning", "Uses your signed-in Antigravity account" in st["note"]
+          and "cannot confirm that all tools and MCP servers are disabled" in st["warning"]
+          and "not a global read-only boundary" in st["warning"] and "use Claude Code" in st["warning"], str(st))
+    agy_mode("unauth")
+    check("agy en: not signed in", ai.AntigravitySuggester().status()["reason"] == "Antigravity is not signed in.")
+    agy_mode("usage_rc")
+    check("agy en: cannot verify", ai.AntigravitySuggester().status()["reason"] == "Could not verify Antigravity sign-in status.")
+    agy_mode("")
+    os.environ["STAR_LISTS_AGY_BIN"] = str(agy_dir / "nope")
+    st = ai.AntigravitySuggester().status()
+    check("agy en: missing", st["reason"] == "Antigravity (the agy command) was not found." and st["setup"])
+    os.environ["STAR_LISTS_AGY_BIN"] = str(AGY_BIN)
+    AGY_SETTINGS.write_text(json.dumps({"modelProvider": "x"}))
+    check("agy en: billing", ai.AntigravitySuggester().status()["reason"]
+          == "Could not verify that Antigravity uses your plan quota.")
+    AGY_SETTINGS.write_text("{}")
+    for mode, text in (("rc_nonzero", "Antigravity did not finish (exit code 1)."),
+                       ("two_results", "Antigravity returned no valid result (exit code 0)."),
+                       ("bad_response", "Antigravity did not return valid JSON. Please try again.")):
+        agy_mode(mode)
+        ok, msg = agy_fails(lambda: s.complete(P), text)
+        check(f"agy en: {mode} message", ok, msg)
+    agy_mode("")
+    sl.set_lang("zh")
+
+    # -- /api/chat with three real backends (Claude Code and Codex missing -> Antigravity is the default)
+    os.environ["STAR_LISTS_CLAUDE_BIN"] = str(agy_dir / "no-claude")
+    os.environ["STAR_LISTS_CODEX_BIN"] = str(agy_dir / "no-codex")
+    work3 = Path(tempfile.mkdtemp(prefix="sl_ai3_"))
+
+    def three() -> ui.App:
+        a3 = ui.App(None, work3, suggesters=[ai.ClaudeCodeSuggester(), ai.CodexSuggester(), ai.AntigravitySuggester()])
+        a3.baseline = BASE
+        return a3
+
+    def wait3(a3: ui.App) -> dict[str, Any]:
+        for _ in range(200):
+            j = a3.chat_status({})
+            if j["status"] != "running":
+                return j
+            time.sleep(0.05)
+        return j
+
+    app3 = three()
+    j = app3.chat_status({})
+    check("api: three backends in order, Antigravity default when the others are missing",
+          [b["id"] for b in j["ai"]["backends"]] == ["claude-code", "codex", "antigravity"]
+          and j["ai"]["default"] == "antigravity" and j["ai"]["backends"][2]["warning"], str(j)[:400])
+    started = app3.start_chat({"lists": DRAFT, "message": "把它们移到 Tools"})
+    j = wait3(app3)
+    ops = (j.get("result") or {}).get("operations") or []
+    check("api: Antigravity turn -> draft operations mapped to keys, invalid ids reported",
+          started["backend"] == "antigravity" and started["label"] == "Antigravity" and j["status"] == "done"
+          and ops and ops[0]["op"] == "add" and ops[0]["list"] == "UL_tools" and len(ops[0]["repos"]) == 1
+          and any("1 个无效的仓库编号" in w for w in j["result"]["warnings"])
+          and j["result"]["usage"]["backend"] == "antigravity", json.dumps(j, ensure_ascii=False)[:500])
+    check("api: nothing written to the data folder", not any(work3.iterdir()))
+    sl.set_lang("en")
+    app3.start_chat({"lists": DRAFT, "message": "add it"})
+    sl.set_lang("zh")
+    j = wait3(app3)
+    check("api: background Antigravity turn keeps the request language", j["status"] == "done"
+          and "in English" in agy_log("turn")[-1]["stdin"]
+          and j["result"]["warnings"] == ["The AI's answer had 1 invalid repository id(s); they were ignored."], str(j)[:300])
+    os.environ["STAR_LISTS_CLAUDE_BIN"] = str(bindir / "claude")
+    app3 = three()
+    picked = app3.start_chat({"lists": DRAFT, "message": "hi", "backend": "antigravity"})
+    wait3(app3)
+    check("api: Antigravity can be picked explicitly while Claude Code is the default",
+          app3.chat_status({})["ai"]["default"] == "claude-code" and picked["backend"] == "antigravity")
+    check("api: unknown backend id refused", raises(lambda: app3.start_chat({"lists": DRAFT, "message": "hi",
+                                                                            "backend": "gemini"}), "没有这个"))
+    agy_mode("unauth")
+    os.environ["STAR_LISTS_CLAUDE_BIN"] = str(agy_dir / "no-claude")
+    app3 = three()
+    ok, msg = agy_fails(lambda: app3.start_chat({"lists": DRAFT, "message": "hi", "backend": "antigravity"}),
+                        "Antigravity 还没有登录。")
+    check("api: unavailable Antigravity refuses with sign-in steps", ok and "agy" in msg.split("\n", 1)[1], msg)
+    check("api: nothing available -> the first backend stays the default", app3.chat_status({})["ai"]["default"] == "claude-code")
+    agy_mode("")
+finally:
+    ai.time = real_time
+    for k, v in saved_env.items():
+        os.environ.pop(k, None)
+        if v is not None:
+            os.environ[k] = v
+    sl.set_lang("zh")
 
 # --------------------------------------------------------------------------- 3. /api/chat in the app
 work = Path(tempfile.mkdtemp(prefix="sl_ai_"))

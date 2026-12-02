@@ -8,7 +8,7 @@ and a list of operations
 applies them to the DRAFT as one undoable step; nothing reaches GitHub until the normal
 preview/apply step.
 
-Two backends, both using a subscription the person already has (the page lets them pick one):
+Three backends, each using a subscription the person already has (the page lets them pick one):
 
 * ``claude-code`` - the local Claude Code CLI (``claude -p``), using whatever account it is logged
   into (a Claude subscription counts against its usage limits; no extra charge). Runs with all
@@ -17,9 +17,14 @@ Two backends, both using a subscription the person already has (the page lets th
   tools cannot be switched off completely; it runs read-only in an empty folder, and the page
   warns that injected text in repo descriptions could make it read local files.
   Model: Codex's default (``STAR_LISTS_CODEX_MODEL``).
+* ``antigravity`` - the local Antigravity CLI (``agy``), using its Google sign-in. It is also an
+  agent whose tools and MCP servers Starshelf cannot prove to be off: it runs headless in an empty
+  folder with session settings that deny every tool, a terminal sandbox, no AI credits and no API
+  model provider, and the page shows a prompt-injection warning. Model ``gemini-4-neon-high``
+  (``STAR_LISTS_AGY_MODEL``); binary ``STAR_LISTS_AGY_BIN``.
 
 What leaves this computer: repo names, languages, descriptions and list names/descriptions, sent
-to Anthropic (Claude) or OpenAI (Codex). The GitHub token is never sent.
+to Anthropic (Claude), OpenAI (Codex) or Google (Antigravity). The GitHub token is never sent.
 """
 
 from __future__ import annotations
@@ -343,7 +348,8 @@ class Suggester(Protocol):
     def status(self) -> dict[str, Any]:
         """{"id", "label", "provider", "available", "reason", "setup": [str], "model", "note", "warning"}.
 
-        No network; may run a local command (CLI backends cache the answer for a minute)."""
+        No model turn; may run a local command that asks the provider for account metadata (CLI
+        backends cache the answer for a minute)."""
 
     def complete(self, prompt: Prompt) -> tuple[dict[str, Any], dict[str, Any]]:
         """Return (parsed JSON answer, usage info)."""
@@ -377,8 +383,8 @@ def search_path() -> str:
 
 def find_cli(name: str, override_env: str) -> Optional[str]:
     override = os.environ.get(override_env)
-    if override:
-        return override if os.access(override, os.X_OK) else None
+    if override:  # an invalid override is reported, never silently replaced by another binary
+        return override if os.path.isfile(override) and os.access(override, os.X_OK) else None
     return shutil.which(name, path=search_path())
 
 
@@ -589,6 +595,227 @@ class CodexSuggester(_CachedStatus):
                                 "Codex did not return valid JSON. Please try again.")) from None
 
 
+# --------------------------------------------------------------------------- Antigravity (agy)
+AGY_DEFAULT_MODEL = "gemini-4-neon-high"
+AGY_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+AGY_PRINT_TIMEOUT = "14m"   # agy's own limit, below CLI_TIMEOUT, so it can stop by itself first
+AGY_USER_SETTINGS = Path(".gemini") / "antigravity-cli" / "settings.json"   # relative to HOME
+# Session-only settings (never saved by agy). Deny > Ask > Allow, so the deny rules win over any
+# allow rule in the user's own settings. This narrows what the agent can do; it is not proof that
+# every tool or MCP server is off (see AGY_WARNING).
+AGY_SESSION_SETTINGS: dict[str, Any] = {
+    "agentMode": "",
+    "toolPermission": "strict",
+    "allowNonWorkspaceAccess": False,
+    "enableTerminalSandbox": True,
+    "useG1Credits": False,
+    "modelProvider": "",
+    "permissions": {"deny": ["command(*)", "read_file(*)", "write_file(*)", "edit_file(*)", "mcp(*)"]},
+}
+# agy gets an allowlisted environment: its login lives under HOME (and the keychain), and nothing
+# else from the parent (API keys, cloud projects, GitHub tokens, parent agent sessions) may steer
+# where it sends data or who pays for it.
+AGY_ENV_KEEP = frozenset({
+    "HOME", "USER", "LOGNAME", "SHELL", "PATH", "TMPDIR", "TMP", "TEMP", "LANG", "TZ", "TERM",
+    "__CF_USER_TEXT_ENCODING", "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS",
+    "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "no_proxy", "all_proxy",
+})
+AGY_ENV_KEEP_PREFIXES = ("LC_", "XDG_")
+AGY_ENV_DROP_PREFIXES = ("ANTIGRAVITY_", "AGY_", "GEMINI_", "GOOGLE_", "GCLOUD_", "CLOUDSDK_", "VERTEX_", "CODEX_",
+                         "OPENAI_", "ANTHROPIC_", "GH_", "GITHUB_") + SESSION_ENV_PREFIXES
+_SECRET_ENV = re.compile(r"TOKEN|SECRET|PASSW|API_?KEY|CREDENTIAL", re.I)
+# Only used to classify a failed `agy usage` (never shown): an explicit "please sign in".
+_AGY_AUTH = re.compile(r"not (?:signed|logged) in|unauthenticated|authentication (?:is )?required"
+                       r"|(?:sign|log)[ -]?in (?:is )?required|please (?:sign|log)[ -]?in", re.I)
+AGY_WARNING = ("Antigravity 是一个能调用工具的 agent，Starshelf 无法确认它的工具和 MCP 服务器已全部禁用"
+               "（会话设置已拒绝所有工具）。仓库简介是别人写的文字；如果其中藏有恶意指令，Antigravity 可能会读取或修改"
+               "你电脑上的文件，并把内容发给外部服务。终端沙箱只限制终端命令，并不等于全局只读。介意的话，请改用 Claude Code。")
+AGY_WARNING_EN = ("Antigravity is an agent with tools, and Starshelf cannot confirm that all tools and MCP servers are "
+                  "disabled (its session settings deny every tool). Repository descriptions are text written by other "
+                  "people; if one hides malicious instructions, Antigravity could read or change files on your computer "
+                  "and send data to external services. The terminal sandbox only restricts terminal commands; it is "
+                  "not a global read-only boundary. If that worries you, use Claude Code instead.")
+
+
+def agy_env(binary: str) -> dict[str, str]:
+    """Environment for agy: an allowlist (HOME, PATH, locale, temp, proxy and certificate settings)
+    minus provider, cloud, GitHub, parent-session and secret-looking names; its own folder first on PATH."""
+    env = {k: v for k, v in os.environ.items()
+           if (k in AGY_ENV_KEEP or k.startswith(AGY_ENV_KEEP_PREFIXES))
+           and not k.startswith(AGY_ENV_DROP_PREFIXES) and not _SECRET_ENV.search(k)}
+    env["PATH"] = os.pathsep.join([str(Path(binary).parent), search_path()])
+    return env
+
+
+class AntigravitySuggester(_CachedStatus):
+    """``agy`` headless (stream-json on stdin/stdout) with a JSON schema, session settings that deny
+    every tool, a terminal sandbox, in an empty folder and a clean environment."""
+
+    id = "antigravity"
+    STATUS_TIMEOUT = 10
+    PREFACE = CodexSuggester.PREFACE
+
+    def __init__(self, model: Optional[str] = None, effort: str = DEFAULT_EFFORT) -> None:
+        super().__init__()
+        self.model = model or os.environ.get("STAR_LISTS_AGY_MODEL") or AGY_DEFAULT_MODEL
+        self.effort = effort
+        self.timeout: float = CLI_TIMEOUT
+
+    @staticmethod
+    def _missing() -> str:
+        return sl.tr("没有找到 Antigravity（agy 命令）。", "Antigravity (the agy command) was not found.")
+
+    def _effort_args(self) -> list[str]:
+        """Model slugs such as gemini-4-neon-high already name their effort; do not pass it twice."""
+        if any(self.model.endswith("-" + e) for e in AGY_EFFORTS):
+            return []
+        return ["--effort", self.effort]
+
+    @staticmethod
+    def _plan_billing() -> bool:
+        """False if the user's agy settings route models elsewhere (an API provider, custom models or
+        a Google Cloud project), or cannot be read. Only key names are looked at; values are never shown."""
+        path = Path.home() / AGY_USER_SETTINGS
+        if not path.exists():
+            return True
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        if not isinstance(data, dict):
+            return False
+        return not any(data.get(k) for k in ("modelProvider", "customModelsConfig", "gcp"))
+
+    @staticmethod
+    def _billing_blocked() -> tuple[str, list[str]]:
+        """(reason, setup lines) when _plan_billing() fails."""
+        return (sl.tr("无法确认 Antigravity 使用的是订阅额度。", "Could not verify that Antigravity uses your plan quota."),
+                sl.tr("Antigravity 的用户设置里配置了其他模型来源（modelProvider、customModelsConfig 或 gcp），"
+                      "或者设置文件无法读取。\n为避免另外按 API 计费，Starshelf 不会使用它。",
+                      "Antigravity's user settings name another model source (modelProvider, "
+                      "customModelsConfig or gcp), or cannot be read.\n"
+                      "To avoid separate API charges, Starshelf does not use it.").split("\n"))
+
+    def _sign_in(self, binary: str) -> str:
+        """Return "ok", "auth" (explicitly not signed in) or "unknown", from ``agy usage --json`` (account
+        quota metadata; no model turn)."""
+        try:
+            with tempfile.TemporaryDirectory(prefix="starshelf-ai-") as cwd:
+                res = subprocess.run([binary, "usage", "--json"], stdin=subprocess.DEVNULL, capture_output=True,
+                                     text=True, errors="replace", timeout=self.STATUS_TIMEOUT,
+                                     env=agy_env(binary), cwd=cwd)
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            return "unknown"
+        try:
+            info = json.loads(res.stdout or "")
+        except json.JSONDecodeError:
+            info = None
+        if res.returncode == 0 and isinstance(info, dict) and info.get("status") == "SUCCESS":
+            command = info.get("command")
+            data = command.get("data") if isinstance(command, dict) and command.get("name") == "usage" else None
+            groups = data.get("groups") if isinstance(data, dict) else None
+            if isinstance(groups, list) and groups and all(isinstance(g, dict) for g in groups):
+                return "ok"
+        return "auth" if _AGY_AUTH.search(f"{res.stdout}\n{res.stderr}") else "unknown"
+
+    def _check(self) -> dict[str, Any]:
+        base = {"id": self.id, "label": "Antigravity", "provider": "Google", "model": self.model,
+                "note": sl.tr("使用你已登录的 Antigravity 账号的额度：模型调用会计入它的用量限额。",
+                              "Uses your signed-in Antigravity account: model calls count against its usage limits."),
+                "warning": sl.tr(AGY_WARNING, AGY_WARNING_EN)}
+        binary = find_cli("agy", "STAR_LISTS_AGY_BIN")
+        if not binary:
+            return {**base, "available": False, "reason": self._missing(),
+                    "setup": sl.tr("安装说明：https://antigravity.google/docs\n装好后在终端运行 agy 并登录一次。",
+                                   "Install it: https://antigravity.google/docs\n"
+                                   "Then run agy in a terminal and sign in once.").split("\n")}
+        if not self._plan_billing():
+            reason, setup = self._billing_blocked()
+            return {**base, "available": False, "reason": reason, "setup": setup}
+        state = self._sign_in(binary)
+        if state == "auth":
+            return {**base, "available": False,
+                    "reason": sl.tr("Antigravity 还没有登录。", "Antigravity is not signed in."),
+                    "setup": sl.tr("在终端运行：\nagy\n然后按提示用 Antigravity 账号登录。",
+                                   "Run this in a terminal:\nagy\nand follow the Antigravity sign-in steps.").split("\n")}
+        if state != "ok":
+            return {**base, "available": False,
+                    "reason": sl.tr("无法确认 Antigravity 的登录状态。", "Could not verify Antigravity sign-in status."),
+                    "setup": sl.tr("在终端运行：\nagy usage --json\n确认网络和账号正常后再试。",
+                                   "Run this in a terminal:\nagy usage --json\n"
+                                   "and try again when the network and account work.").split("\n")}
+        return {**base, "available": True, "reason": "", "setup": []}
+
+    def complete(self, prompt: Prompt) -> tuple[dict[str, Any], dict[str, Any]]:
+        binary = find_cli("agy", "STAR_LISTS_AGY_BIN")
+        if not binary:
+            raise AIError(self._missing())
+        if not self._plan_billing():   # re-checked per turn: settings may change within the status cache
+            reason, setup = self._billing_blocked()
+            raise AIError("\n".join([reason] + setup))
+        # agy stream-json input: one NDJSON message per line, keyed by "event" (not "type").
+        event = {"event": "user", "message": {"content": self.PREFACE + prompt.system + "\n\n" + prompt.user}}
+        with tempfile.TemporaryDirectory(prefix="starshelf-ai-") as root:
+            cwd = Path(root) / "work"   # the agent's workspace: empty; schema and settings live next to it
+            cwd.mkdir()
+            schema, settings = Path(root) / "schema.json", Path(root) / "settings.json"
+            schema.write_text(json.dumps(prompt.schema), encoding="utf-8")
+            settings.write_text(json.dumps(AGY_SESSION_SETTINGS), encoding="utf-8")
+            cmd = ([binary, "--input-format", "stream-json", "--output-format", "stream-json",
+                    "--json-schema", str(schema), "--model", self.model] + self._effort_args()
+                   + ["--disable-slash-commands", "--sandbox", "--settings", str(settings),
+                      "--print-timeout", AGY_PRINT_TIMEOUT])
+            try:
+                res = subprocess.run(cmd, input=json.dumps(event, ensure_ascii=False) + "\n", capture_output=True,
+                                     text=True, errors="replace", env=agy_env(binary), cwd=str(cwd),
+                                     timeout=self.timeout)
+            except subprocess.TimeoutExpired:
+                minutes = max(1, round(self.timeout / 60))
+                raise AIError(sl.tr(f"Antigravity 在 {minutes} 分钟内没有完成，已停止。可以减少仓库数量后重试。",
+                                    f"Antigravity did not finish within {minutes} minutes and was stopped. "
+                                    f"Try again with fewer repositories.")) from None
+            except OSError:
+                raise AIError(sl.tr("无法启动 Antigravity（agy 命令）。", "Could not start Antigravity (the agy command).")) from None
+        # Fixed messages only: agy's raw output may hold repo text, local paths or account details.
+        rc = res.returncode
+        if rc != 0:
+            raise AIError(sl.tr(f"Antigravity 没有完成（退出码 {rc}）。", f"Antigravity did not finish (exit code {rc})."))
+        results: Optional[list[dict[str, Any]]] = []
+        for line in res.stdout.splitlines():
+            if not line.strip():
+                continue
+            try:
+                ev = json.loads(line)
+            except json.JSONDecodeError:
+                results = None   # stream-json output is NDJSON only; anything else is not trusted
+                break
+            if isinstance(ev, dict) and ev.get("event") == "result":
+                results.append(ev)
+        if not results or len(results) != 1 or not isinstance(results[0].get("result"), dict):
+            raise AIError(sl.tr(f"Antigravity 没有返回有效结果（退出码 {rc}）。",
+                                f"Antigravity returned no valid result (exit code {rc})."))
+        out = results[0]["result"]   # {"event": "result", "result": {status, response, structured_output, usage, ...}}
+        if out.get("status") != "SUCCESS":
+            raise AIError(sl.tr(f"Antigravity 没有完成（退出码 {rc}）。", f"Antigravity did not finish (exit code {rc})."))
+        data = out.get("structured_output")
+        if data is None:
+            try:
+                data = json.loads(out.get("response") or "")
+            except (TypeError, json.JSONDecodeError):
+                data = None
+        if not isinstance(data, dict):
+            raise AIError(sl.tr("Antigravity 返回的内容不是有效的 JSON，请重试。",
+                                "Antigravity did not return valid JSON. Please try again."))
+        usage: dict[str, Any] = {"backend": self.id, "model": self.model}   # the requested model
+        u = out.get("usage")
+        if isinstance(u, dict):
+            for key in ("input_tokens", "output_tokens"):   # thinking / cache tokens overlap; not added
+                value = u.get(key)
+                if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+                    usage[key] = value
+        return data, usage
+
+
 def default_backends() -> list[Suggester]:
     """In the order the page offers them (the first available one is the default)."""
-    return [ClaudeCodeSuggester(), CodexSuggester()]
+    return [ClaudeCodeSuggester(), CodexSuggester(), AntigravitySuggester()]
