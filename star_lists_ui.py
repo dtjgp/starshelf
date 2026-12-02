@@ -763,24 +763,24 @@ def main(argv: Optional[list[str]] = None, client: Optional[sl.Client] = None) -
         app = App(client, workdir, sleep=args.sleep, settle=args.settle,
                   suggesters=ai.default_backends(), lang=args.lang)
         server = build_server(app, args.port)
-        app.warm_backends(args.lang)
     except sl.StarListsError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     port = server.server_address[1]
     url = f"http://127.0.0.1:{port}/#t={app.token}&lang={args.lang}"
-    write_lock(workdir, url, port)
-    for sig in (signal.SIGTERM, getattr(signal, "SIGHUP", None)):  # no SIGHUP on Windows
-        if sig is not None:
-            signal.signal(sig, _interrupt)
-    if args.exit_with_parent:
-        threading.Thread(target=watch_parent, args=(server, app, os.getppid()), daemon=True).start()
-    print(sl.tr(f"Starshelf 已启动: {url}\n数据文件夹: {workdir}\n关闭: 在这个窗口按 Ctrl+C",
-                f"Starshelf is running: {url}\nData folder: {workdir}\nTo stop: press Ctrl+C in this window"),
-          flush=True)
-    if not args.no_browser:
-        threading.Timer(0.5, webbrowser.open, args=(url,)).start()
     try:
+        write_lock(workdir, url, port)
+        for sig in (signal.SIGTERM, getattr(signal, "SIGHUP", None)):  # no SIGHUP on Windows
+            if sig is not None:
+                signal.signal(sig, _interrupt)
+        if args.exit_with_parent:
+            threading.Thread(target=watch_parent, args=(server, app, os.getppid()), daemon=True).start()
+        print(sl.tr(f"Starshelf 已启动: {url}\n数据文件夹: {workdir}\n关闭: 在这个窗口按 Ctrl+C",
+                    f"Starshelf is running: {url}\nData folder: {workdir}\nTo stop: press Ctrl+C in this window"),
+              flush=True)
+        app.warm_backends(args.lang)
+        if not args.no_browser:
+            threading.Timer(0.5, webbrowser.open, args=(url,)).start()
         server.serve_forever(poll_interval=0.5)
     except KeyboardInterrupt:
         if app.job.status == "running":
