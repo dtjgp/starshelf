@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+from dataclasses import dataclass
 import io
 import json
 import re
@@ -28,7 +29,7 @@ class FakeGitHub:
         self.counter = 0
         self.mutations = 0
         self.fail_at: Optional[int] = None
-        self.topics_queried = 0               # Stars queries that asked for repositoryTopics(first: 10)
+        self.topic_selections: list[str] = []  # the repositoryTopics selection of each Stars query
 
     # ---- setup helpers
     def add_repo(self, name: str, starred: bool = True) -> str:
@@ -60,12 +61,28 @@ class FakeGitHub:
         }
 
     # ---- GraphQL
+    @staticmethod
+    def _selection(query: str, field: str) -> str:
+        """``field(args) { ... }`` from a query, braces matched, whitespace collapsed ("" if absent)."""
+        start = query.find(field)
+        if start < 0:
+            return ""
+        depth, i = 0, query.index("{", start)
+        while True:
+            depth += {"{": 1, "}": -1}.get(query[i], 0)
+            i += 1
+            if depth == 0:
+                return " ".join(query[start:i].split())
+
     def _node(self, rid: str, n_topics: int) -> dict[str, Any]:
-        """A starred repo node; repositoryTopics only when asked, limited like `first: N`."""
+        """A starred repo node. repositoryTopics only when asked, limited like `first: N`; a repo
+        without the key gets no field at all, and null / {"nodes": null} are passed through."""
         node = {k: v for k, v in self.repos[rid].items() if k != "repositoryTopics"}
-        if n_topics:
-            topics = self.repos[rid].get("repositoryTopics", {"nodes": []})
-            node["repositoryTopics"] = {**topics, "nodes": topics["nodes"][:n_topics]} if topics else topics
+        if n_topics and "repositoryTopics" in self.repos[rid]:
+            topics = self.repos[rid]["repositoryTopics"]
+            if isinstance(topics, dict) and isinstance(topics.get("nodes"), list):
+                topics = {**topics, "nodes": topics["nodes"][:n_topics]}
+            node["repositoryTopics"] = topics
         return node
 
     def _page(self, seq: list[Any], after: Optional[str]) -> tuple[list[Any], dict[str, Any]]:
@@ -90,7 +107,7 @@ class FakeGitHub:
         if op == "Stars":
             chunk, info = self._page(self.starred, v.get("after"))
             first = re.search(r"repositoryTopics\(first:\s*(\d+)\)", query)
-            self.topics_queried += bool(first)
+            self.topic_selections.append(self._selection(query, "repositoryTopics"))
             edges = [{"starredAt": f"2026-0{1 + i % 9}-01T00:00:00Z",
                       "node": self._node(r, int(first[1]) if first else 0)} for i, r in enumerate(chunk)]
             return {"viewer": {"starredRepositories": {"edges": edges, "pageInfo": info}}}
@@ -487,8 +504,34 @@ code, out = run(g, "plan", "--dir", str(d))
 check("already unstarred on GitHub: nothing to do", code == 0 and "Nothing to do" in out, out)
 
 # --------------------------------------------------------------------------- 16. repositoryTopics (read-only metadata)
+TOPICS_SELECTION = "repositoryTopics(first: 10) { nodes { topic { name } } }"
+
+
 def topic_nodes(*names: Any) -> dict[str, Any]:
     return {"nodes": [{"topic": {"name": n}} for n in names]}
+
+
+@dataclass
+class LegacyRepoInfo:
+    """RepoInfo exactly as released before topics existed (origin/main at 7de411e)."""
+    id: str
+    full_name: str
+    starred: bool = True
+    description: str = ""
+    language: str = ""
+    stars: int = 0
+    archived: bool = False
+    pushed_at: str = ""
+    starred_at: str = ""
+    url: str = ""
+
+
+def legacy_from_json(data: dict[str, Any]) -> tuple[dict[str, sl.ListInfo], dict[str, LegacyRepoInfo]]:
+    """The released State.from_json: format check, then ListInfo(**d) / RepoInfo(**d) per record."""
+    if data.get("format") != sl.SNAPSHOT_FORMAT:
+        raise sl.StarListsError(f"Unsupported snapshot format: {data.get('format')!r}")
+    return ({d["id"]: sl.ListInfo(**d) for d in data["lists"]},
+            {d["id"]: LegacyRepoInfo(**d) for d in data["repos"]})
 
 
 g = initial()
@@ -499,57 +542,112 @@ g.repos[g.rid("alice/repo1")]["repositoryTopics"] = {"nodes": [
     {"topic": {"name": "edge-ai"}}, {"topic": {"name": ""}}, {}]}
 g.repos[g.rid("alice/repo2")]["repositoryTopics"] = topic_nodes(*(f"t{i:02d}" for i in range(12)))
 g.repos[g.rid("alice/repo3")]["repositoryTopics"] = {"nodes": []}
-g.repos[g.rid("alice/repo4")]["repositoryTopics"] = None
-g.topics_queried = 0
+g.repos[g.rid("alice/repo4")]["repositoryTopics"] = None              # field is null
+g.repos[g.rid("alice/repo6")]["repositoryTopics"] = {"nodes": None}   # connection without nodes
+# alice/repo5 has no repositoryTopics key at all: the fake leaves the field out of the response
+g.topic_selections = []
 d = fresh_dir()
 code, out = run(g, "export", "--dir", str(d))
 check("topics: export exit 0", code == 0, out)
-check("topics: query asks for the first 10 topic names", g.topics_queried == 1 + (13 - 1) // g.page)
+check("topics: every Stars page asks for exactly repositoryTopics(first: 10) { nodes { topic { name } } }",
+      g.topic_selections == [TOPICS_SELECTION] * (1 + (13 - 1) // g.page), str(g.topic_selections))
 snap = json.loads((d / "snapshot.json").read_text(encoding="utf-8"))
-by_name = {r["full_name"]: r for r in snap["repos"]}
-check("topics: normalized (lowercase, trimmed, deduplicated, junk skipped) in snapshot.json",
-      by_name["alice/repo1"]["topics"] == ["python", "edge-ai"], str(by_name["alice/repo1"].get("topics")))
-check("topics: at most 10 per repo, in GitHub's order",
-      by_name["alice/repo2"]["topics"] == [f"t{i:02d}" for i in range(10)], str(by_name["alice/repo2"].get("topics")))
-check("topics: repos without topics (empty, null, missing) get []",
-      all(by_name[n]["topics"] == [] for n in ("alice/repo3", "alice/repo4", "alice/repo5")),
-      str({n: by_name[n].get("topics") for n in ("alice/repo3", "alice/repo4", "alice/repo5")}))
+rid1, rid2 = g.rid("alice/repo1"), g.rid("alice/repo2")
+check("topics: repo records keep the released shape (no topics key)",
+      all(set(r) == set(LegacyRepoInfo.__dataclass_fields__) for r in snap["repos"]), str(snap["repos"][0]))
+check("topics: stored in a top-level map, only for repos that have topics",
+      snap["repo_topics"] == {rid1: ["python", "edge-ai"], rid2: [f"t{i:02d}" for i in range(10)]},
+      str(snap.get("repo_topics")))
 st = sl.State.load(d / "snapshot.json")
-check("topics: State keeps them", st.repos[g.rid("alice/repo1")].topics == ["python", "edge-ai"]
-      and st.repos[g.rid("alice/repo3")].topics == [])
+check("topics: normalized (lowercase, trimmed, deduplicated, junk skipped), at most 10, in GitHub's order",
+      st.repos[rid1].topics == ["python", "edge-ai"] and st.repos[rid2].topics == [f"t{i:02d}" for i in range(10)])
+check("topics: empty, null, missing field and null nodes give []",
+      all(st.repos[g.rid(f"alice/repo{i}")].topics == [] for i in (3, 4, 5, 6)),
+      str({i: st.repos[g.rid(f"alice/repo{i}")].topics for i in (3, 4, 5, 6)}))
+check("topics: State round-trips", sl.State.from_json(st.to_json()) == st)
 check("topics: layout.yaml and inventory.csv unchanged by topics", load(d) == load(plain_dir)
       and (d / "inventory.csv").read_text(encoding="utf-8-sig") == (plain_dir / "inventory.csv").read_text(encoding="utf-8-sig"))
 code, out = run(g, "plan", "--dir", str(d))
 check("topics: no-op plan stays a no-op", code == 0 and "Nothing to do" in out, out)
+try:
+    legacy_lists, legacy_repos = legacy_from_json(snap)
+    ok = (set(legacy_repos) == set(st.repos) and legacy_repos[rid1].full_name == "alice/repo1"
+          and len(legacy_lists) == len(st.lists))
+    detail = ""
+except Exception as exc:  # noqa: BLE001 - the failure itself is the finding
+    ok, detail = False, f"{type(exc).__name__}: {exc}"
+check("topics: the released reader (no topics field) still loads a new snapshot", ok, detail)
+empty = sl.State.from_json(json.loads((plain_dir / "snapshot.json").read_text(encoding="utf-8")))
+check("topics: no topics -> empty map, released shape", empty.to_json()["repo_topics"] == {}
+      and legacy_from_json(empty.to_json())[1].keys() == empty.repos.keys())
 
 # old snapshot (before topics existed): loads with topics == [] and restores
 g = initial()
 d = fresh_dir()
 run(g, "export", "--dir", str(d))
 old = json.loads((d / "snapshot.json").read_text(encoding="utf-8"))
-for r in old["repos"]:
-    r.pop("topics", None)
+old.pop("repo_topics", None)
 old_path = d / "old_snapshot.json"
 old_path.write_text(json.dumps(old), encoding="utf-8")
 st = sl.State.load(old_path)
 check("topics: old snapshot without topics loads, every repo has []", all(r.topics == [] for r in st.repos.values())
       and len(st.repos) == 13)
-check("topics: old snapshot round-trips with explicit empty topics",
-      all(r["topics"] == [] for r in st.to_json()["repos"]) and sl.State.from_json(st.to_json()) == st)
+check("topics: old snapshot round-trips", sl.State.from_json(st.to_json()) == st)
 save(d, reorg(load(d)))
 run(g, "apply", "--dir", str(d), *COMMON)
 code, out = run(g, "restore", str(old_path), "--dir", str(d), *COMMON)
 check("topics: restore from an old snapshot works", code == 0 and g.view() == INITIAL_VIEW, out)
 
+# per-repo "topics" (written by the first topics version, #16) is still read; the top-level map wins
+mixed = json.loads(json.dumps(old))
+mixed["repos"][0]["topics"] = ["From-Record"]
+mixed["repos"][1]["topics"] = ["record"]
+mixed["repo_topics"] = {mixed["repos"][1]["id"]: ["map"]}
+st = sl.State.from_json(mixed)
+check("topics: per-repo topics read; top-level map takes precedence",
+      st.repos[mixed["repos"][0]["id"]].topics == ["from-record"] and st.repos[mixed["repos"][1]["id"]].topics == ["map"]
+      and "topics" not in st.to_json()["repos"][0])
+
 # malformed topics in a snapshot never crash the load
 bad = json.loads(json.dumps(old))
-for r, value in zip(bad["repos"], ("python", None, 5, {"a": 1}, ["Rust", "rust", " CLI ", 5, None, "", "cli", ["x"]],
-                                   [f"T{i}" for i in range(15)])):
-    r["topics"] = value
+values = ("python", None, 5, {"a": 1}, ["Rust", "rust", " CLI ", 5, None, "", "cli", ["x"]], [f"T{i}" for i in range(15)])
+bad["repo_topics"] = {r["id"]: v for r, v in zip(bad["repos"], values)}
 st = sl.State.from_json(bad)
 got = [st.repos[r["id"]].topics for r in bad["repos"][:6]]
-check("topics: malformed values become [] or are cleaned",
+check("topics: malformed map values become [] or are cleaned",
       got == [[], [], [], [], ["rust", "cli"], [f"t{i}" for i in range(10)]], str(got))
+for r, v in zip(bad["repos"], values):
+    r["topics"] = v
+bad["repo_topics"] = ["not", "a", "map"]
+st = sl.State.from_json(bad)
+got = [st.repos[r["id"]].topics for r in bad["repos"][:6]]
+check("topics: a malformed map is ignored; malformed per-repo values cleaned",
+      got == [[], [], [], [], ["rust", "cli"], [f"t{i}" for i in range(10)]], str(got))
+
+# topics are metadata: changing them between preview and apply changes neither plan nor fingerprint,
+# and apply / restore never write snapshot topics back
+import star_lists_ui as ui  # noqa: E402
+
+g = initial()
+g.repos[g.rid("alice/repo1")]["repositoryTopics"] = topic_nodes("old-topic")
+d = fresh_dir()
+run(g, "export", "--dir", str(d))
+snap_state = sl.State.load(d / "snapshot.json")
+save(d, reorg(load(d)))
+layout = sl.parse_layout((d / "layout.yaml").read_text(encoding="utf-8"))
+before = sl.build_plan(layout, sl.fetch_state(g), snap_state)
+g.repos[g.rid("alice/repo1")]["repositoryTopics"] = topic_nodes("new-topic")
+g.repos[g.rid("alice/repo2")]["repositoryTopics"] = topic_nodes("added")
+after = sl.build_plan(layout, sl.fetch_state(g), snap_state)
+check("topics: topic-only drift keeps a non-empty plan and its fingerprint", before.n_ops > 0
+      and ui.plan_fingerprint(before) == ui.plan_fingerprint(after), f"{before.n_ops} ops")
+code, out = run(g, "apply", "--dir", str(d), *COMMON)
+live = sl.fetch_state(g)
+check("topics: apply leaves live topics alone", code == 0 and live.repos[g.rid("alice/repo1")].topics == ["new-topic"], out)
+code, out = run(g, "restore", str(d / "snapshot.json"), "--dir", str(d), *COMMON)
+live = sl.fetch_state(g)
+check("topics: restore does not write snapshot topics back", code == 0 and g.view() == INITIAL_VIEW
+      and live.repos[g.rid("alice/repo1")].topics == ["new-topic"] and live.repos[g.rid("alice/repo2")].topics == ["added"], out)
 
 # RepoInfo construction stays compatible
 a = sl.RepoInfo("R1", "a/b", True, "d", "Py", 5, False, "p", "s", "u")
@@ -560,7 +658,8 @@ check("topics: RepoInfo positional and keyword construction unchanged, topics de
 b.topics.append("y")
 check("topics: default list not shared between instances", sl.RepoInfo("R4", "g/h").topics == [])
 check("topics: normalize_topics helper", sl.normalize_topics(["A", "a", " b ", 3, None]) == ["a", "b"]
-      and sl.normalize_topics("abc") == [] and sl.normalize_topics(None) == [])
+      and sl.normalize_topics("abc") == [] and sl.normalize_topics(None) == []
+      and sl.normalize_topics([f"x{i}" for i in range(10)] + [None] * 5 + ["late"]) == [f"x{i}" for i in range(10)])
 
 # the shared fake (tests/fake_github.py, used by the UI tests) serves topics the same way
 sys.path.insert(0, str(Path(__file__).parent))
@@ -579,6 +678,17 @@ snap_path = fresh_dir() / "snap.json"
 st.save(snap_path)
 check("topics: shared fake seeds topics from a snapshot", sl.fetch_state(fake_github.FakeGitHub.from_snapshot(str(snap_path)))
       .repos[sg.rid(name)].topics == st.repos[sg.rid(name)].topics)
+odd = json.loads(snap_path.read_text(encoding="utf-8"))
+odd.pop("repo_topics")
+odd["repos"][0]["topics"], odd["repos"][1]["topics"] = "python", 5
+odd_path = fresh_dir() / "odd.json"
+odd_path.write_text(json.dumps(odd), encoding="utf-8")
+try:
+    st = sl.fetch_state(fake_github.FakeGitHub.from_snapshot(str(odd_path)))
+    ok, detail = st.repos[odd["repos"][0]["id"]].topics == [] and st.repos[odd["repos"][1]["id"]].topics == [], ""
+except Exception as exc:  # noqa: BLE001
+    ok, detail = False, f"{type(exc).__name__}: {exc}"
+check("topics: shared fake cleans malformed snapshot topics like the real loader", ok, detail)
 
 # --------------------------------------------------------------------------- report
 width = max(len(n) for n, _, _ in results)
