@@ -151,6 +151,7 @@ query Stars($after: String) {
         node {
           id nameWithOwner description url stargazerCount isArchived pushedAt
           primaryLanguage { name }
+          repositoryTopics(first: 10) { nodes { topic { name } } }
         }
       }
       pageInfo { hasNextPage endCursor }
@@ -287,6 +288,33 @@ class GitHubClient:
 
 
 # --------------------------------------------------------------------------- state model
+TOPICS_MAX = 10  # topic names read per repo (Q_STARS asks for repositoryTopics(first: 10))
+
+
+def normalize_topics(raw: Any) -> list[str]:
+    """Topic names as clean lowercase strings, first occurrence kept, at most TOPICS_MAX.
+    Anything that is not a list of strings (old or hand-edited snapshots) gives []."""
+    if not isinstance(raw, list):
+        return []
+    out: list[str] = []
+    for name in raw:
+        if not isinstance(name, str):
+            continue
+        name = name.strip().lower()
+        if name and name not in out:
+            out.append(name)
+    return out[:TOPICS_MAX]
+
+
+def _topic_names(node: dict[str, Any]) -> list[str]:
+    """Names from a GraphQL ``repositoryTopics { nodes { topic { name } } }`` field (may be null)."""
+    conn = node.get("repositoryTopics")
+    nodes = conn.get("nodes") if isinstance(conn, dict) else None
+    if not isinstance(nodes, list):
+        return []
+    return normalize_topics([((n.get("topic") or {}) if isinstance(n, dict) else {}).get("name") for n in nodes])
+
+
 @dataclass
 class RepoInfo:
     id: str
@@ -299,6 +327,7 @@ class RepoInfo:
     pushed_at: str = ""
     starred_at: str = ""
     url: str = ""
+    topics: list[str] = field(default_factory=list)  # read-only GitHub metadata; never written back
 
 
 @dataclass
@@ -345,7 +374,8 @@ class State:
         if data.get("format") != SNAPSHOT_FORMAT:
             raise StarListsError(f"Unsupported snapshot format: {data.get('format')!r}")
         lists = {d["id"]: ListInfo(**d) for d in data["lists"]}
-        repos = {d["id"]: RepoInfo(**d) for d in data["repos"]}
+        # Snapshots from before topics existed have no "topics" key; bad values are cleaned, not fatal.
+        repos = {d["id"]: RepoInfo(**{**d, "topics": normalize_topics(d.get("topics"))}) for d in data["repos"]}
         return cls(login=data["login"], fetched_at=data["fetched_at"], lists=lists, repos=repos)
 
     def save(self, path: Path) -> None:
@@ -401,7 +431,7 @@ def fetch_state(client: Client, workers: int = 4) -> State:
                 language=(n.get("primaryLanguage") or {}).get("name") or "",
                 stars=int(n.get("stargazerCount") or 0), archived=bool(n.get("isArchived")),
                 pushed_at=n.get("pushedAt") or "", starred_at=edge.get("starredAt") or "",
-                url=n.get("url") or "")
+                url=n.get("url") or "", topics=_topic_names(n))
         return out
 
     def read_items(list_id: str) -> list[dict[str, Any]]:
