@@ -254,6 +254,10 @@ class App:
         self.settle = settle
         self.token = secrets.token_urlsafe(18)
         self.lock = threading.RLock()
+        # Backend status checks run one at a time (the backends' status caches are not thread-safe, and
+        # a second caller should wait for a running check instead of starting the CLIs again). A lock of
+        # its own, so a slow check never blocks the draft or apply endpoints; it never takes self.lock.
+        self._backends_lock = threading.Lock()
         self.baseline: Optional[sl.State] = None
         self.job = Job()
         self.suggesters: list[ai.Suggester] = suggesters if suggesters is not None else ai.default_backends()
@@ -380,6 +384,11 @@ class App:
     # ---- AI assistant (draft only: nothing here writes to GitHub)
     def _backends(self) -> dict[str, Any]:
         """Every backend's status, probed at the same time (each check may start a slow CLI), in a fixed order."""
+        with self._backends_lock:
+            return self._probe_backends()
+
+    def _probe_backends(self) -> dict[str, Any]:
+        """``_backends()`` without the lock; the caller holds ``self._backends_lock``."""
         lang = sl.get_lang()   # the language is per thread: each probe thread uses the request's language
 
         def probe(s: ai.Suggester) -> dict[str, Any]:
@@ -409,11 +418,12 @@ class App:
         return t
 
     def _pick_backend(self, body: dict[str, Any]) -> tuple[ai.Suggester, dict[str, Any]]:
-        wanted = body.get("backend") or self._backends()["default"]
-        suggester = next((s for s in self.suggesters if s.id == wanted), None)
-        if suggester is None:
-            raise ai.AIError(sl.tr("没有这个 AI 选项", "There is no such AI option."))
-        status = suggester.status()
+        with self._backends_lock:
+            wanted = body.get("backend") or self._probe_backends()["default"]
+            suggester = next((s for s in self.suggesters if s.id == wanted), None)
+            if suggester is None:
+                raise ai.AIError(sl.tr("没有这个 AI 选项", "There is no such AI option."))
+            status = suggester.status()
         if not status.get("available"):
             reason = status.get("reason") or sl.tr("AI 不可用", "The AI is not available.")
             raise ai.AIError("\n".join([reason] + list(status.get("setup") or [])))

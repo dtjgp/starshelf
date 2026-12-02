@@ -1275,6 +1275,16 @@ with sync_playwright() as p:
     kp.locator("#popover .opt", has_text="新建列表").click()
     check("P4 the picker's 'New list…' is blocked too", not kp.locator("#listDialog").is_visible())
     kp.keyboard.press("Escape")
+    doomed = kp.locator("#lists .litem", has_text="FunProjects")   # a list that exists on GitHub
+    doomed.hover(); doomed.locator("[data-act=edit]").click()
+    kp.click("#ldDelete"); kp.click("#ldDelete")
+    kp.click("#btnNewList"); kp.fill("#ldName", "Cap again"); kp.click("#ldSave")
+    kp.locator("#toast").evaluate("el => el.hidden = true")
+    doomed.locator("[data-act=undelete]").click()
+    check("P4 restoring a deleted list is blocked at 32 lists", cap.inner_text() == "32 / 32"
+          and "doomed" in (doomed.get_attribute("class") or "")
+          and kp.locator("#toastMsg").inner_text() == "GitHub 最多允许 32 个列表。请先删除一个列表，再新建。",
+          f"{cap.inner_text()} {kp.locator('#toastMsg').inner_text()}")
     clean(kp)
     check("P4 discarding frees the cap again", cap.inner_text() == f"{n_lists} / 32" and kp.locator("#btnNewList").is_enabled()
           and last_state(kp).get("listsFull") is False)

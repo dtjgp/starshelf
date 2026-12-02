@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -830,6 +831,49 @@ sl.set_lang("en")
 app_slow.warm_backends("en").join(5)
 check("warm-up probes every backend once in the background, in the given language",
       [s.langs for s in slow] == [["zh", "en"]] * 3, str([s.langs for s in slow]))
+
+
+class CachedSlow(ai._CachedStatus):
+    """A real cached status (as the CLI backends use) whose check is slow; it counts its checks."""
+
+    def __init__(self, id: str) -> None:
+        super().__init__()
+        self.id, self.checks = id, 0
+
+    def _check(self) -> dict[str, Any]:
+        self.checks += 1
+        time.sleep(0.3)
+        return {"id": self.id, "label": self.id, "provider": "x", "model": "m", "note": "", "warning": "",
+                "available": True, "reason": "", "setup": []}
+
+
+cached = [CachedSlow("claude-code"), CachedSlow("codex"), CachedSlow("antigravity")]
+app_c = ui.App(None, work, suggesters=cached)
+errs: list[str] = []
+
+
+def guarded(fn: Any) -> Any:
+    def run() -> None:
+        sl.set_lang("en")
+        try:
+            fn()
+        except Exception as exc:  # noqa: BLE001 - the test records any error
+            errs.append(repr(exc))
+    return run
+
+
+sl.set_lang("en")
+warm = app_c.warm_backends("en")
+others = [threading.Thread(target=guarded(app_c._backends)),
+          threading.Thread(target=guarded(lambda: app_c._pick_backend({"backend": "codex"}))),
+          threading.Thread(target=guarded(lambda: app_c._pick_backend({})))]
+for th in others:
+    th.start()
+warm.join(10)
+for th in others:
+    th.join(10)
+check("warm-up and concurrent status requests: no errors, one check per backend",
+      not errs and [c.checks for c in cached] == [1, 1, 1], f"{errs} {[c.checks for c in cached]}")
 
 # --------------------------------------------------------------------------- report
 fails = [r for r in results if not r[1]]
