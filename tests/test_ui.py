@@ -32,6 +32,11 @@ def check(name: str, cond: bool, detail: str = "") -> None:
 
 
 g = FakeGitHub.from_snapshot(SNAP, page=100)
+# Topics for the search tests (the demo snapshot has none).
+TOPIC_REPOS = {"fabrikam/orbit-meadow": ["llm", "quantization", "edge-ai", "onnx", "tensorrt", "inference"],
+               "contoso-research/cobalt-tundra": ["quantization-aware-training", "pytorch"]}
+for _name, _topics in TOPIC_REPOS.items():
+    g.set_topics(_name, _topics)
 initial = g.view()
 work = Path(tempfile.mkdtemp(prefix="sl_ui_")) / "stars_backup"
 fake = FakeSuggester(id="claude-code", label="Claude Code", provider="Anthropic")
@@ -1487,8 +1492,92 @@ with sync_playwright() as p:
           and "已经没有这一步的改动" in ap.locator("#toastMsg").inner_text(), ap.locator("#toastMsg").inner_text())
     clean(ap)
     ac2.close()
+    # ---------------------------------------------------------------- PR #18: topics and search prefixes (T1-T9)
+    tc, tp = open_page(False)
+    _, st_now = call("GET", "/api/state", AUTH)
+    base = st_now["baseline"]
+    repos_by = {r["id"]: r for r in base["repos"]}
+    member = {}
+    for l in base["lists"]:
+        for rid in l["items"]:
+            member.setdefault(rid, []).append(l["name"].lower())
+    in_view = [r for r in base["repos"] if r["starred"] or r["id"] in member]
+    rows_t = tp.locator("#rows .row")
+
+    def expect_rows(query: str, want: list) -> tuple:
+        search(tp, query)
+        got = sorted(tp.locator("#rows .row a.name").all_inner_texts())
+        return got == sorted(r["full_name"] for r in want), f"{query!r}: {len(got)} rows, want {len(want)}"
+
+    check("T0 the page payload carries topics", repos_by[g.rid("fabrikam/orbit-meadow")]["topics"]
+          == TOPIC_REPOS["fabrikam/orbit-meadow"] and all(isinstance(r.get("topics"), list) for r in base["repos"]))
+    check("T1 the resting list shows no topic tags", tp.locator(".tag.topic").count() == 0)
+    hay = lambda r: (r["full_name"] + " " + (r["description"] or "") + " " + " ".join(r["topics"])).lower()  # noqa: E731
+    by_topic = [r for r in in_view if "quantization" in " ".join(r["topics"]) and "quantization" not in
+                (r["full_name"] + " " + (r["description"] or "")).lower()]
+    ok, why = expect_rows("quantization", [r for r in in_view if "quantization" in hay(r)])
+    hit = tp.locator("#rows .row", has_text="fabrikam/orbit-meadow").locator(".tag.topic")
+    check("T1 free words also match topics (2 repos match only through a topic)", ok and len(by_topic) == 2, why)
+    check("T1 only the matching topics are shown, as plain text", hit.all_inner_texts() == ["quantization"]
+          and hit.first.evaluate("e => e.children.length") == 0
+          and tp.locator("#rows .row", has_text="contoso-research/cobalt-tundra").locator(".tag.topic").inner_text()
+          == "quantization-aware-training", str(hit.all_inner_texts()))
+    check("T1 topic tags are not gold", not gold_hits(tp, ok=GOLD_OK), str(gold_hits(tp, ok=GOLD_OK)))
+    py = [r for r in in_view if (r["language"] or "").lower() == "python"]
+    ok1, why1 = expect_rows("lang:python", py)
+    ok2, why2 = expect_rows("LANG:Python", py)
+    jup = [r for r in in_view if r["language"] == "Jupyter Notebook"]
+    ok3, why3 = expect_rows("lang:jupyter", jup)
+    ok4, why4 = expect_rows('lang:"Jupyter Notebook"', jup)
+    check("T2 lang: matches the language, case-insensitive, by name start or quoted", ok1 and ok2 and ok3 and ok4 and py and jup,
+          " | ".join((why1, why2, why3, why4)))
+    llm = [r for r in in_view if "llm related" in member.get(r["id"], [])]
+    ok1, why1 = expect_rows('in:"LLM related"', llm)
+    ok2, why2 = expect_rows("in:llm", [r for r in in_view if any("llm" in n for n in member.get(r["id"], []))])
+    check("T3 in: matches a list name (quoted with a space, or part of it)", ok1 and ok2 and llm, why1 + " | " + why2)
+    none = [r for r in in_view if r["id"] not in member]
+    ok, why = expect_rows("-in:any", none)
+    check("T4 -in:any finds repos in no list (same as the 'not in any list' count)", ok
+          and rows_t.count() == int(tp.locator("#nNone").inner_text()), why)
+    arch = [r for r in in_view if r["archived"]]
+    ok1, why1 = expect_rows("archived", arch)
+    ok2, why2 = expect_rows("is:archived", arch)
+    check("T5 archived / is:archived find archived repos", ok1 and ok2 and arch, why1 + " | " + why2)
+    old = [r for r in in_view if r["pushed_at"] and r["pushed_at"][:4] < "2026"]
+    new = [r for r in in_view if r["pushed_at"] and r["pushed_at"][:4] > "2025"]
+    may = [r for r in in_view if r["pushed_at"] and r["pushed_at"][:7] < "2026-05"]
+    ok1, why1 = expect_rows("pushed:<2026", old)
+    ok2, why2 = expect_rows("pushed:>2025", new)
+    ok3, why3 = expect_rows("pushed:<2026-05", may)
+    check("T6 pushed:<YYYY / >YYYY / <YYYY-MM compare the last push", ok1 and ok2 and ok3 and new and may,
+          " | ".join((why1, why2, why3)))
+    # Earlier sections reshuffle memberships (no repo may be unlisted here), so derive the list and the
+    # year from a listed repo at hand.
+    pick = next(r for r in in_view if r["id"] in member and r["pushed_at"])
+    lname, yr = member[pick["id"]][0], int(pick["pushed_at"][:4])
+    lshown = next(l["name"] for l in base["lists"] if l["name"].lower() == lname)
+    combo = [r for r in in_view if any(lname in n for n in member.get(r["id"], [])) and (r["pushed_at"] or "")[:4] == str(yr)]
+    ok, why = expect_rows(f'in:"{lshown}" pushed:>{yr - 1} pushed:<{yr + 1}', combo)
+    combo2 = [r for r in in_view if (r["language"] or "").lower() == "python" and "edgeai" in member.get(r["id"], [])
+              and "demo" in (r["description"] or "").lower()]
+    ok2, why2 = expect_rows('demo lang:python in:EdgeAI', combo2)
+    check("T7 prefixes and words combine with AND", ok and ok2 and combo and combo2, why + " | " + why2)
+    total = len(in_view)
+    ok1, why1 = expect_rows("pushed:<20", in_view)
+    ok2, why2 = expect_rows("lang:", in_view)
+    check("T8 an unfinished prefix filters nothing while typing", ok1 and ok2 and rows_t.count() == total, why1 + " | " + why2)
+    title_zh = tp.locator("#q").get_attribute("title")
+    tp.select_option("#uiLang", "en")
+    title_en, ph_en = tp.locator("#q").get_attribute("title"), tp.locator("#q").get_attribute("placeholder")
+    check("T9 the search box tooltip lists the prefixes, in both languages",
+          all(x in title_zh for x in ("lang:python", "in:", "-in:any", "archived", "pushed:<2024"))
+          and all(x in title_en for x in ("lang:python", "in:", "-in:any", "archived", "pushed:<2024"))
+          and not re.search(r"[\u4e00-\u9fff]", title_en + ph_en), title_en)
+    tp.select_option("#uiLang", "zh")
+    search(tp, "")
+    tc.close()
     ac.close()
-    check("no JS errors or missing strings (PR #3, #15 and #16 checks)", not errors, "\n".join(errors[:10]))
+    check("no JS errors or missing strings (PR #3, #15, #16 and #18 checks)", not errors, "\n".join(errors[:10]))
     browser.close()
 
 server.shutdown()

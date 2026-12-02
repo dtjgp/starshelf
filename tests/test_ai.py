@@ -119,6 +119,22 @@ check("chat reply keeps line breaks (Markdown) and maps ids", md == "已移动 *
 check("chat: a question without operations is fine", ai.interpret_chat(c, cp, {"reply": "哪个列表？", "operations": []})["operations"] == [])
 check("chat: nothing at all refused", raises(lambda: ai.interpret_chat(c, cp, {"reply": "", "operations": []}), "没有给出回答"))
 
+# topics: up to five per repo in the prompt, none when a repo has none; the page payload carries them all
+TOPIC_BASE = state()
+TOPIC_BASE.repos["R2"].topics = ["llm", "agents", "rag", "vision", "speech", "robotics", "extra"]
+TOPIC_BASE.repos["R4"].topics = ["cli"]
+tp = ai.build_chat_prompt(ai.parse_chat({"lists": DRAFT, "message": "hi"}, TOPIC_BASE), TOPIC_BASE.repos)
+line = lambda name: next(l for l in tp.user.splitlines() if f"| {name} |" in l)  # noqa: E731
+check("chat prompt: topics appended, at most 5", line("alice/repo2").endswith(" | topics: llm,agents,rag,vision,speech")
+      and "robotics" not in tp.user and line("alice/repo4").endswith(" | in: L2 | topics: cli"), line("alice/repo2"))
+check("chat prompt: no topics part for a repo without topics", "topics:" not in line("alice/repo3")
+      and "topics:" not in ai.build_chat_prompt(chat_req("hi"), BASE.repos).user.split("Repositories", 1)[1]
+      .split("\n", 1)[1], line("alice/repo3"))
+check("chat prompt: the topics column is described once in the header", "topics: up to 5 GitHub topics" in tp.user)
+payload = {r["id"]: r for r in ui.state_payload(TOPIC_BASE)["repos"]}
+check("page payload: every repo has its topics (all of them, a list)", payload["R2"]["topics"] == TOPIC_BASE.repos["R2"].topics
+      and payload["R3"]["topics"] == [] and all(isinstance(r["topics"], list) for r in payload.values()))
+
 P = cp  # the CLI backend checks below send this chat prompt
 
 # --------------------------------------------------------------------------- 2. CLI backends (fake claude / codex executables)
