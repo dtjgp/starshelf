@@ -686,8 +686,18 @@ class AntigravitySuggester(_CachedStatus):
             return False
         return not any(data.get(k) for k in ("modelProvider", "customModelsConfig", "gcp"))
 
+    @staticmethod
+    def _billing_blocked() -> tuple[str, list[str]]:
+        """(reason, setup lines) when _plan_billing() fails."""
+        return (sl.tr("无法确认 Antigravity 使用的是订阅额度。", "Could not verify that Antigravity uses your plan quota."),
+                sl.tr("Antigravity 的用户设置里配置了其他模型来源（modelProvider、customModelsConfig 或 gcp），"
+                      "或者设置文件无法读取。\n为避免另外按 API 计费，Starshelf 不会使用它。",
+                      "Antigravity's user settings name another model source (modelProvider, "
+                      "customModelsConfig or gcp), or cannot be read.\n"
+                      "To avoid separate API charges, Starshelf does not use it.").split("\n"))
+
     def _sign_in(self, binary: str) -> str:
-        """"ok", "auth" (explicitly not signed in) or "unknown", from ``agy usage --json`` (account
+        """Return "ok", "auth" (explicitly not signed in) or "unknown", from ``agy usage --json`` (account
         quota metadata; no model turn)."""
         try:
             with tempfile.TemporaryDirectory(prefix="starshelf-ai-") as cwd:
@@ -720,14 +730,8 @@ class AntigravitySuggester(_CachedStatus):
                                    "Install it: https://antigravity.google/docs\n"
                                    "Then run agy in a terminal and sign in once.").split("\n")}
         if not self._plan_billing():
-            return {**base, "available": False,
-                    "reason": sl.tr("无法确认 Antigravity 使用的是订阅额度。",
-                                    "Could not verify that Antigravity uses your plan quota."),
-                    "setup": sl.tr("Antigravity 的用户设置里配置了其他模型来源（modelProvider、customModelsConfig 或 gcp），"
-                                   "或者设置文件无法读取。\n为避免另外按 API 计费，Starshelf 不会使用它。",
-                                   "Antigravity's user settings name another model source (modelProvider, "
-                                   "customModelsConfig or gcp), or cannot be read.\n"
-                                   "To avoid separate API charges, Starshelf does not use it.").split("\n")}
+            reason, setup = self._billing_blocked()
+            return {**base, "available": False, "reason": reason, "setup": setup}
         state = self._sign_in(binary)
         if state == "auth":
             return {**base, "available": False,
@@ -746,6 +750,9 @@ class AntigravitySuggester(_CachedStatus):
         binary = find_cli("agy", "STAR_LISTS_AGY_BIN")
         if not binary:
             raise AIError(self._missing())
+        if not self._plan_billing():   # re-checked per turn: settings may change within the status cache
+            reason, setup = self._billing_blocked()
+            raise AIError("\n".join([reason] + setup))
         event = {"type": "user", "message": {"role": "user",
                                              "content": self.PREFACE + prompt.system + "\n\n" + prompt.user}}
         with tempfile.TemporaryDirectory(prefix="starshelf-ai-") as root:

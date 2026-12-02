@@ -228,7 +228,7 @@ AGY_SENTINELS = ("GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENT
                  "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION", "ANTIGRAVITY_SESSION_ID", "AGY_TOKEN", "GCLOUD_PROJECT",
                  "CLOUDSDK_CONFIG", "VERTEX_LOCATION", "GH_TOKEN", "GITHUB_TOKEN", "OPENAI_API_KEY", "ANTHROPIC_API_KEY",
                  "CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CODEX_HOME", "MY_SERVICE_SECRET", "SOME_PASSWORD",
-                 "STARSHELF_UNKNOWN_VAR")
+                 "STARSHELF_UNKNOWN_VAR", "XDG_API_KEY", "XDG_SECRET_TOKEN")
 FAKE_AGY = r'''#!@PY@
 import json, os, sys, time
 args = sys.argv[1:]
@@ -238,7 +238,7 @@ LEAK_MARK = @MARK@
 def record(entry):
     entry.update({"env_leaks": [k for k in SENT if k in os.environ],
                   "path0": os.environ.get("PATH", "").split(os.pathsep)[0], "home": os.environ.get("HOME"),
-                  "lang": os.environ.get("LANG"), "lc_all": os.environ.get("LC_ALL"), "tmpdir": "TMPDIR" in os.environ,
+                  "lang": os.environ.get("LANG"), "no_proxy": os.environ.get("NO_PROXY"), "lc_all": os.environ.get("LC_ALL"), "tmpdir": "TMPDIR" in os.environ,
                   "cwd": os.getcwd(), "cwd_files": sorted(os.listdir(os.getcwd()))})
     with open(@LOG@, "a") as f:
         f.write(json.dumps(entry) + "\n")
@@ -311,6 +311,8 @@ elif mode == "structured_non_dict":
     result["structured_output"] = [1]
 elif mode == "bad_usage":
     result["usage"] = {"input_tokens": "x", "output_tokens": -5}
+elif mode == "bool_usage":
+    result["usage"] = {"input_tokens": True, "output_tokens": False}
 elif mode == "no_usage":
     result.pop("usage")
 emit(result)
@@ -356,13 +358,13 @@ FORBIDDEN_FLAGS = {"-p", "--print", "--prompt", "--dangerously-skip-permissions"
                    "-c", "--conversation", "--resume", "-r", "--remote-agent", "--remote-control", "--project",
                    "--new-project", "--prompt-interactive", "-i", "--agent"}
 agy_keys = ("STAR_LISTS_AGY_BIN", "STAR_LISTS_AGY_MODEL", "STAR_LISTS_CLAUDE_BIN", "STAR_LISTS_CODEX_BIN", "HOME", "PATH",
-            "LANG", "LC_ALL", "TMPDIR") + AGY_SENTINELS
+            "LANG", "LC_ALL", "TMPDIR", "NO_PROXY") + AGY_SENTINELS
 saved_env = {k: os.environ.get(k) for k in agy_keys}
 real_time = ai.time
 try:
     os.environ.update({k: LEAK_MARK for k in AGY_SENTINELS})
     os.environ.update({"HOME": str(AGY_HOME), "LANG": "zh_CN.UTF-8", "LC_ALL": "zh_CN.UTF-8",
-                       "TMPDIR": tempfile.gettempdir(), "STAR_LISTS_AGY_BIN": str(AGY_BIN)})
+                       "TMPDIR": tempfile.gettempdir(), "STAR_LISTS_AGY_BIN": str(AGY_BIN), "NO_PROXY": "localhost"})
     os.environ.pop("STAR_LISTS_AGY_MODEL", None)
     agy_mode("")
 
@@ -443,6 +445,18 @@ try:
         st = ai.AntigravitySuggester().status()
         check(f"agy: user settings with {label} -> cannot verify plan quota", not st["available"]
               and st["reason"] == "无法确认 Antigravity 使用的是订阅额度。" and LEAK_MARK not in json.dumps(st), str(st))
+    n_turns = len(agy_log("turn"))
+    for label, text in (("modelProvider", json.dumps({"modelProvider": "vertex-" + LEAK_MARK})),
+                        ("customModelsConfig", json.dumps({"customModelsConfig": {"x": LEAK_MARK}})),
+                        ("gcp", json.dumps({"gcp": {"project": LEAK_MARK}})), ("malformed", "{" + LEAK_MARK),
+                        ("not an object", "[]"), ("unreadable", json.dumps({"model": "x"}))):
+        AGY_SETTINGS.write_text(text)
+        if label == "unreadable":
+            AGY_SETTINGS.chmod(0o000)
+        ok, msg = agy_fails(lambda: ai.AntigravitySuggester().complete(P), "无法确认 Antigravity 使用的是订阅额度。")
+        AGY_SETTINGS.chmod(0o644)
+        check(f"agy: a chat turn re-checks billing ({label}) and never starts agy", ok
+              and len(agy_log("turn")) == n_turns, msg)
     AGY_SETTINGS.write_text(json.dumps({"model": "gemini-4-neon-medium", "trustedWorkspaces": [], "modelProvider": ""}))
     check("agy: ordinary user settings are fine", ai.AntigravitySuggester().status()["available"])
 
@@ -504,6 +518,10 @@ try:
     check("agy: clean environment (keys, cloud, GitHub, parent sessions, unknown vars); PATH, HOME, locale kept",
           t["env_leaks"] == [] and t["path0"] == str(bindir) and t["home"] == str(AGY_HOME)
           and t["lang"] == "zh_CN.UTF-8" and t["lc_all"] == "zh_CN.UTF-8" and t["tmpdir"], str(t))
+    env = ai.agy_env(str(AGY_BIN))
+    check("agy: secret-named XDG_* variables dropped, allowlisted proxy settings kept",
+          "XDG_API_KEY" not in env and "XDG_SECRET_TOKEN" not in env and env.get("NO_PROXY") == "localhost"
+          and t["no_proxy"] == "localhost", str(sorted(env)))
     check("agy: parent environment unchanged", os.environ["GEMINI_API_KEY"] == LEAK_MARK and os.environ["HOME"] == str(AGY_HOME))
     env = ai.cli_env(str(bindir / "claude"), ai.ClaudeCodeSuggester.DROP_ENV)
     check("agy: Claude Code / Codex environment contract unchanged", "ANTHROPIC_API_KEY" not in env
@@ -527,7 +545,7 @@ try:
     check("agy: falls back to JSON in response", s.complete(P)[0] == {"reply": "from response", "operations": []})
     agy_mode("nested")
     check("agy: result object nested in the result event", s.complete(P)[0]["reply"] == "已把 r1 加进 L2")
-    for mode in ("bad_usage", "no_usage"):
+    for mode in ("bad_usage", "bool_usage", "no_usage"):
         agy_mode(mode)
         check(f"agy: {mode} -> no invented token counts", s.complete(P)[1] == {"backend": "antigravity",
                                                                              "model": "gemini-4-neon-high"})
