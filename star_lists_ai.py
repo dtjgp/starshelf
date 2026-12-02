@@ -753,8 +753,8 @@ class AntigravitySuggester(_CachedStatus):
         if not self._plan_billing():   # re-checked per turn: settings may change within the status cache
             reason, setup = self._billing_blocked()
             raise AIError("\n".join([reason] + setup))
-        event = {"type": "user", "message": {"role": "user",
-                                             "content": self.PREFACE + prompt.system + "\n\n" + prompt.user}}
+        # agy stream-json input: one NDJSON message per line, keyed by "event" (not "type").
+        event = {"event": "user", "message": {"content": self.PREFACE + prompt.system + "\n\n" + prompt.user}}
         with tempfile.TemporaryDirectory(prefix="starshelf-ai-") as root:
             cwd = Path(root) / "work"   # the agent's workspace: empty; schema and settings live next to it
             cwd.mkdir()
@@ -789,12 +789,12 @@ class AntigravitySuggester(_CachedStatus):
             except json.JSONDecodeError:
                 results = None   # stream-json output is NDJSON only; anything else is not trusted
                 break
-            if isinstance(ev, dict) and ev.get("type") == "result":
+            if isinstance(ev, dict) and ev.get("event") == "result":
                 results.append(ev)
-        if not results or len(results) != 1:
+        if not results or len(results) != 1 or not isinstance(results[0].get("result"), dict):
             raise AIError(sl.tr(f"Antigravity 没有返回有效结果（退出码 {rc}）。",
                                 f"Antigravity returned no valid result (exit code {rc})."))
-        out = results[0]["result"] if isinstance(results[0].get("result"), dict) else results[0]
+        out = results[0]["result"]   # {"event": "result", "result": {status, response, structured_output, usage, ...}}
         if out.get("status") != "SUCCESS":
             raise AIError(sl.tr(f"Antigravity 没有完成（退出码 {rc}）。", f"Antigravity did not finish (exit code {rc})."))
         data = out.get("structured_output")

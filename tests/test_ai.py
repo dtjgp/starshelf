@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import time
@@ -278,23 +279,40 @@ def content(path):
 record({"kind": "turn", "args": args, "stdin": stdin, "schema_path": opt("--json-schema"),
         "settings_path": opt("--settings"), "schema": content(opt("--json-schema")),
         "settings": content(opt("--settings"))})
+# Like the real agy: every stdin line must be an NDJSON message with "event": "user".
+for line in stdin.splitlines():
+    try:
+        msg = json.loads(line)
+    except ValueError:
+        print("error: stream input is not valid JSON", file=sys.stderr); sys.exit(1)
+    if not isinstance(msg, dict) or "event" not in msg:
+        print('error: stream input message is missing the "event" field', file=sys.stderr); sys.exit(1)
+    if msg["event"] != "user" or not isinstance((msg.get("message") or {}).get("content"), str):
+        print("error: unsupported stream input message", file=sys.stderr); sys.exit(1)
 def emit(ev):
     print(json.dumps(ev, ensure_ascii=False), flush=True)
 B = {"to": "", "name": "", "description": ""}
 answer = {"reply": "已把 r1 加进 L2", "operations": [{**B, "op": "add", "repos": ["r1", "r999"], "list": "L2"}]}
-result = {"type": "result", "status": "SUCCESS", "response": json.dumps(answer), "structured_output": answer,
-          "usage": {"input_tokens": 1200, "output_tokens": 80, "thinking_tokens": 500, "cache_read_tokens": 300,
-                    "total_tokens": 2080}, "num_turns": 1, "conversation_id": "c", "duration_seconds": 3}
-emit({"type": "init", "session_id": "s"})
-emit({"type": "message", "role": "assistant", "content": "working"})
+# Real agy event shapes: {"event": ..., <event name>: {...}}; the result envelope is nested.
+env = {"conversation_id": "c", "status": "SUCCESS", "response": json.dumps(answer), "duration_seconds": 3,
+       "num_turns": 1, "structured_output": answer, "json_schema": {},
+       "usage": {"input_tokens": 1200, "output_tokens": 80, "thinking_tokens": 500, "cache_read_tokens": 300,
+                 "total_tokens": 2080}}
+result = {"event": "result", "result": env}
+emit({"event": "init", "conversation_id": "c", "init": {}})
+emit({"event": "step_update", "step_update": {"status": "running"}})
 if mode == "slow":
     time.sleep(5)
 if mode == "response_only":
-    result.pop("structured_output"); result["response"] = json.dumps({"reply": "from response", "operations": []})
-elif mode == "nested":
-    result = {"type": "result", "result": {k: v for k, v in result.items() if k != "type"}}
+    env.pop("structured_output"); env["response"] = json.dumps({"reply": "from response", "operations": []})
+elif mode == "legacy_type":        # the old guess: "type" instead of "event"
+    result = {"type": "result", "result": env}
+elif mode == "legacy_type_flat":
+    result = {"type": "result", **env}
+elif mode == "flat":               # "event": "result" without the nested result object
+    result = {"event": "result", **env}
 elif mode == "status_error":
-    result["status"] = "ERROR"; result["response"] = LEAK_MARK
+    env["status"] = "ERROR"; env["response"] = LEAK_MARK
 elif mode == "rc_nonzero":
     emit(result); print(LEAK_MARK, file=sys.stderr); sys.exit(1)
 elif mode == "malformed":
@@ -304,17 +322,17 @@ elif mode == "no_result":
 elif mode == "two_results":
     emit(result)
 elif mode == "non_object":
-    result.pop("structured_output"); result["response"] = "[1, 2]"
+    env.pop("structured_output"); env["response"] = "[1, 2]"
 elif mode == "bad_response":
-    result.pop("structured_output"); result["response"] = "not json " + LEAK_MARK
+    env.pop("structured_output"); env["response"] = "not json " + LEAK_MARK
 elif mode == "structured_non_dict":
-    result["structured_output"] = [1]
+    env["structured_output"] = [1]
 elif mode == "bad_usage":
-    result["usage"] = {"input_tokens": "x", "output_tokens": -5}
+    env["usage"] = {"input_tokens": "x", "output_tokens": -5}
 elif mode == "bool_usage":
-    result["usage"] = {"input_tokens": True, "output_tokens": False}
+    env["usage"] = {"input_tokens": True, "output_tokens": False}
 elif mode == "no_usage":
-    result.pop("usage")
+    env.pop("usage")
 emit(result)
 '''
 FAKE_AGY = (FAKE_AGY.replace("@PY@", sys.executable).replace("@MODE@", repr(str(AGY_MODE)))
@@ -508,8 +526,8 @@ try:
     lines = t["stdin"].splitlines()
     ev = json.loads(lines[0]) if lines else {}
     check("agy: stdin is one NDJSON user event with preface, system prompt and request",
-          len(lines) == 1 and ev.get("type") == "user" and ev.get("message", {}).get("role") == "user"
-          and ev["message"].get("content") == ai.AntigravitySuggester.PREFACE + P.system + "\n\n" + P.user
+          len(lines) == 1 and ev.get("event") == "user" and "type" not in ev
+          and ev.get("message", {}).get("content") == ai.AntigravitySuggester.PREFACE + P.system + "\n\n" + P.user
           and "把它们移到 Tools" in ev["message"]["content"], t["stdin"][:300])
     check("agy: runs in an empty temp folder; schema/settings outside it; all removed afterwards",
           "starshelf-ai-" in t["cwd"] and t["cwd_files"] == [] and not t["schema_path"].startswith(t["cwd"] + os.sep)
@@ -543,8 +561,15 @@ try:
         check(f"agy: {m} already names its effort -> no --effort", "--effort" not in a, str(a))
     agy_mode("response_only")
     check("agy: falls back to JSON in response", s.complete(P)[0] == {"reply": "from response", "operations": []})
-    agy_mode("nested")
-    check("agy: result object nested in the result event", s.complete(P)[0]["reply"] == "已把 r1 加进 L2")
+    probe = subprocess.run([str(AGY_BIN), "--input-format", "stream-json", "--output-format", "stream-json"],
+                           input=json.dumps({"type": "user", "message": {"content": "hi"}}) + "\n",
+                           capture_output=True, text=True, cwd=tempfile.gettempdir())
+    check("fake agy: like the real one, rejects a stdin message without \"event\"", probe.returncode == 1
+          and 'missing the "event" field' in probe.stderr and probe.stdout == "", probe.stderr)
+    for mode in ("legacy_type", "legacy_type_flat", "flat"):
+        agy_mode(mode)
+        ok, msg = agy_fails(lambda: s.complete(P), "Antigravity 没有返回有效结果（退出码 0）。")
+        check(f"agy: {mode} result event is not accepted (needs \"event\": \"result\" with a result object)", ok, msg)
     for mode in ("bad_usage", "bool_usage", "no_usage"):
         agy_mode(mode)
         check(f"agy: {mode} -> no invented token counts", s.complete(P)[1] == {"backend": "antigravity",
