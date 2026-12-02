@@ -292,8 +292,10 @@ TOPICS_MAX = 10  # topic names read per repo (Q_STARS asks for repositoryTopics(
 
 
 def normalize_topics(raw: Any) -> list[str]:
-    """Topic names as clean lowercase strings, first occurrence kept, at most TOPICS_MAX.
-    Anything that is not a list of strings (old or hand-edited snapshots) gives []."""
+    """Topic names as trimmed lowercase strings, first occurrence kept, at most TOPICS_MAX.
+
+    A value that is not a list gives []; inside a list, items that are not strings, or are empty
+    after trimming, are skipped (old or hand-edited snapshots must never stop a load)."""
     if not isinstance(raw, list):
         return []
     out: list[str] = []
@@ -303,7 +305,9 @@ def normalize_topics(raw: Any) -> list[str]:
         name = name.strip().lower()
         if name and name not in out:
             out.append(name)
-    return out[:TOPICS_MAX]
+            if len(out) == TOPICS_MAX:
+                break
+    return out
 
 
 def _topic_names(node: dict[str, Any]) -> list[str]:
@@ -366,7 +370,11 @@ class State:
             "login": self.login,
             "fetched_at": self.fetched_at,
             "lists": [asdict(lst) for lst in self.lists.values()],
-            "repos": [asdict(r) for r in self.repos.values()],
+            # Repo records keep the shape released before topics existed: older Starshelf versions
+            # build RepoInfo(**record) and would reject a "topics" key, but they ignore unknown
+            # top-level keys, so topics live in this separate map (repo id -> names).
+            "repos": [{k: v for k, v in asdict(r).items() if k != "topics"} for r in self.repos.values()],
+            "repo_topics": {r.id: list(r.topics) for r in self.repos.values() if r.topics},
         }
 
     @classmethod
@@ -374,8 +382,16 @@ class State:
         if data.get("format") != SNAPSHOT_FORMAT:
             raise StarListsError(f"Unsupported snapshot format: {data.get('format')!r}")
         lists = {d["id"]: ListInfo(**d) for d in data["lists"]}
-        # Snapshots from before topics existed have no "topics" key; bad values are cleaned, not fatal.
-        repos = {d["id"]: RepoInfo(**{**d, "topics": normalize_topics(d.get("topics"))}) for d in data["repos"]}
+        # Snapshots from before topics existed have no topics at all. The first topics version
+        # (#16) wrote a per-repo "topics" key; it is still read, but the top-level map wins.
+        # Malformed values are cleaned, never fatal.
+        topic_map = data.get("repo_topics")
+        topic_map = topic_map if isinstance(topic_map, dict) else {}
+        repos: dict[str, RepoInfo] = {}
+        for d in data["repos"]:
+            record = {k: v for k, v in d.items() if k != "topics"}
+            raw = topic_map[d["id"]] if d["id"] in topic_map else d.get("topics")
+            repos[d["id"]] = RepoInfo(**record, topics=normalize_topics(raw))
         return cls(login=data["login"], fetched_at=data["fetched_at"], lists=lists, repos=repos)
 
     def save(self, path: Path) -> None:

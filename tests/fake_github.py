@@ -30,11 +30,12 @@ class FakeGitHub:
         snap = json.load(open(path, encoding="utf-8"))
         g = cls(**kw)
         g.login = snap["login"]
+        topics = {rid: r.topics for rid, r in sl.State.from_json(snap).repos.items()}  # the real loader's cleaning
         for r in snap["repos"]:
             g.repos[r["id"]] = {"id": r["id"], "nameWithOwner": r["full_name"], "description": r["description"],
                                 "url": r["url"], "stargazerCount": r["stars"], "isArchived": r["archived"],
                                 "pushedAt": r["pushed_at"], "primaryLanguage": {"name": r["language"]} if r["language"] else None,
-                                "repositoryTopics": {"nodes": [{"topic": {"name": t}} for t in r.get("topics") or []]}}
+                                "repositoryTopics": {"nodes": [{"topic": {"name": t}} for t in topics[r["id"]]]}}
             if r["starred"]:
                 g.starred.append(r["id"])
                 g.starred_at[r["id"]] = r["starred_at"]
