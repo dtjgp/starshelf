@@ -373,6 +373,17 @@ details pre { max-height: 220px; overflow: auto; background: var(--sunk); border
 .warn b { color: var(--remove); }
 .setup { margin: 8px 0 0; padding: 8px 10px; background: var(--panel); border-radius: 6px; font: 12px/16px var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; user-select: all; }
 
+/* ---------- keyboard shortcuts sheet ---------- */
+.kbody h3:first-child { margin-top: 4px; }
+.krow { display: flex; align-items: center; gap: 12px; padding: 6px 0; border-bottom: 1px solid var(--rule-2); font: var(--t-body-sm); }
+.krow:last-of-type { border-bottom: 0; }
+.klabel { flex: 1; min-width: 0; }
+.kapp { font: var(--t-caption); color: var(--ink-2); }
+.kkeys { display: flex; gap: 6px; flex: none; }
+.krow kbd { min-width: 22px; padding: 1px 6px; text-align: center; border-radius: 5px; border: 1px solid var(--ctl-border);
+  background: var(--sunk); color: var(--ink); font: 12px/18px var(--font-mono); }
+.krow kbd.off { color: var(--ink-2); border-style: dashed; }
+
 /* ---------- toast & drag ---------- */
 .toast {
   position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%); z-index: 60;
@@ -656,6 +667,14 @@ body.resizing { cursor: col-resize; user-select: none; }
     <div id="bkList" class="snaps"></div>
   </div>
   <div class="dlg-actions"><span class="spacer"></span><button id="bkClose" data-i18n="close"></button></div>
+</dialog>
+
+<dialog id="keysDialog" aria-labelledby="kdTitle">
+  <div class="dlg">
+    <h2 id="kdTitle" data-i18n="kTitle"></h2>
+    <div id="kdBody" class="kbody"></div>
+  </div>
+  <div class="dlg-actions"><span class="spacer"></span><button id="kdClose" data-i18n="close"></button></div>
 </dialog>
 
 <script>
@@ -1013,6 +1032,17 @@ const STR = {
   needLink: ["请用启动时终端里显示的完整链接打开这个页面（链接末尾带有 #t=…）。",
              "Open this page with the full link shown in the terminal at start-up (it ends with #t=…)."],
   restoredDraft: [n => `已恢复上次未应用的 ${n} 处修改`, n => `Restored ${en(n, "unapplied change")} from last time`],
+
+  // keyboard shortcuts (the ⌘/ sheet); labels reuse newList, preview, allStars, noList, toUnstar, undo, redo, selAll
+  kTitle: ["键盘快捷键", "Keyboard shortcuts"],
+  kGroupGeneral: ["通用", "General"], kGroupView: ["视图", "View"], kGroupEdit: ["编辑", "Edit"], kGroupDialogs: ["对话框", "Dialogs"],
+  kSearch: ["搜索仓库", "Search repositories"],
+  kChat: ["打开或关闭 AI 助手", "Open or close the AI assistant"],
+  kRefresh: ["从 GitHub 重新读取", "Refresh from GitHub"],
+  kShortcuts: ["显示键盘快捷键", "Show keyboard shortcuts"],
+  kEsc: ["关闭弹层、对话框或取消选择", "Close a popover or dialog, or clear the selection"],
+  kSubmit: ["在对话框中：保存，或跳到确认按钮", "In a dialog: save, or move to the confirm button"],
+  kAppOnly: ["仅在 Starshelf App 中可用", "Only in the Starshelf app"],
 };
 function t(key, ...args) {
   const pair = STR[key];
@@ -1265,7 +1295,7 @@ window.addEventListener("pagehide", flushOnExit);
 document.addEventListener("visibilitychange", () => { if (document.visibilityState === "hidden") flushOnExit(); });
 
 // ------------------------------------------------------------------ rendering
-function render() { renderTop(); renderSide(); renderMain(); }
+function render() { renderTop(); renderSide(); renderMain(); reportState(); }
 
 function renderTop() {
   const s = summary();
@@ -1288,6 +1318,7 @@ function renderTop() {
     review.disabled = s.total === 0;
     review.append(t("preview"), h("span", { class: "count", id: "changeCount", "data-zero": s.total === 0 }, s.total));
   }
+  reportState();
 }
 
 function renderSide() {
@@ -1928,6 +1959,7 @@ async function toggleChat(open) {
   $("#app").classList.toggle("chat-open", CHAT.open);
   $("#btnChat").classList.toggle("on", CHAT.open);
   $("#btnChat").setAttribute("aria-pressed", String(CHAT.open));
+  reportState();
   if (!$("#toast").hidden) placeToast();
   if (!CHAT.open) return;
   renderChat();
@@ -2327,7 +2359,7 @@ $("#chatHistory").addEventListener("click", () => {
 $("#chatBackend").addEventListener("change", e => { AI.form.backend = e.target.value; rememberBackend(AI.form.backend); renderChat(); });
 $("#chatForm").addEventListener("submit", e => { e.preventDefault(); sendChat(); });
 $("#chatInput").addEventListener("keydown", e => {
-  if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); sendChat(); }
+  if (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); sendChat(); }
 });
 
 // ------------------------------------------------------------------ backups
@@ -2475,20 +2507,199 @@ side.addEventListener("drop", e => {
   else doAdd(key, ids);
 });
 
-document.addEventListener("keydown", e => {
-  const mod = e.metaKey || e.ctrlKey;
-  if (e.key === "Escape") {
-    if (pop) { e.preventDefault(); closePopover(); return; }
-    if (!document.querySelector("dialog[open]") && S.sel.size) { S.sel.clear(); renderSelection(); }
+// ------------------------------------------------------------------ keyboard shortcuts and menu commands
+// One registry drives the key handler, the ⌘/ cheat sheet and (through window.starshelfCommand) the
+// macOS app's menus. "mod" is ⌘ on a Mac and Ctrl elsewhere. Bindings marked "app" are used only in
+// the Starshelf app: in a browser those keys belong to the browser (find, new window, tabs, reload).
+const IN_APP = !!(window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.starshelf);
+const IS_MAC = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent || "");
+const KEYS = [
+  { id: "search.focus", group: "kGroupGeneral", label: "kSearch", keys: [{ mod: true, key: "f", app: true }, { key: "/" }] },
+  { id: "list.new", group: "kGroupGeneral", label: "newList", keys: [{ mod: true, key: "n", app: true }] },
+  { id: "draft.preview", group: "kGroupGeneral", label: "preview", keys: [{ mod: true, key: "Enter" }] },
+  { id: "github.refresh", group: "kGroupGeneral", label: "kRefresh", keys: [{ mod: true, key: "r", app: true }] },
+  { id: "chat.toggle", group: "kGroupGeneral", label: "kChat", keys: [{ mod: true, key: "i" }] },
+  { id: "help.shortcuts", group: "kGroupGeneral", label: "kShortcuts", keys: [{ mod: true, key: "/" }] },
+  { id: "view.all", group: "kGroupView", label: "allStars", keys: [{ mod: true, code: "Digit1", app: true }] },
+  { id: "view.none", group: "kGroupView", label: "noList", keys: [{ mod: true, code: "Digit2", app: true }] },
+  { id: "view.unstar", group: "kGroupView", label: "toUnstar", keys: [{ mod: true, code: "Digit3", app: true }] },
+  { id: "edit.undo", group: "kGroupEdit", label: "undo", keys: [{ mod: true, key: "z" }] },
+  { id: "edit.redo", group: "kGroupEdit", label: "redo", keys: [{ mod: true, shift: true, key: "z" }, { ctrl: true, key: "y" }] },
+  { id: "edit.selectAll", group: "kGroupEdit", label: "selAll", keys: [{ mod: true, key: "a" }] },
+  // listed in the cheat sheet; handled by the dialog and Esc rules below, not by the registry match
+  { id: "dialog.submit", group: "kGroupDialogs", label: "kSubmit", keys: [{ mod: true, key: "Enter" }], doc: true },
+  { id: "dismiss", group: "kGroupDialogs", label: "kEsc", keys: [{ key: "Escape" }], doc: true },
+];
+// While typing, these combinations still act (they never produce text); everything else goes to the field.
+const WHILE_TYPING = new Set(["search.focus", "draft.preview", "help.shortcuts", "chat.toggle", "view.all", "view.none",
+                              "view.unstar", "list.new", "github.refresh"]);
+
+function matches(b, e) {
+  if (b.app && !IN_APP) return false;
+  const meta = IS_MAC && !!b.mod, ctrl = IS_MAC ? !!b.ctrl : !!(b.mod || b.ctrl);
+  if (e.metaKey !== meta || e.ctrlKey !== ctrl || e.altKey || e.shiftKey !== !!b.shift) return false;
+  return b.code ? e.code === b.code : (e.key || "").toLowerCase() === b.key.toLowerCase();
+}
+function findKey(e) {
+  for (const k of KEYS) if (!k.doc && k.keys.some(b => matches(b, e))) return k;
+  return null;
+}
+const DIALOGS = { listDialog: "list", reviewDialog: "review", backupDialog: "backup", keysDialog: "shortcuts" };
+const openDialog = () => document.querySelector("dialog[open]");
+const modal = () => { const d = openDialog(); return d ? (DIALOGS[d.id] || "other") : "none"; };
+
+// In the preview dialog ⌘↩ only moves the focus to the confirm checkbox or the apply button; writing
+// to GitHub always needs its own click or Enter.
+function focusReviewConfirm() {
+  const ok = $("#rvUnstarOk"), go = $("#rvActions button.primary");
+  if (ok && !ok.checked) { ok.focus(); return "ok"; }
+  if (go && !go.disabled) { go.focus(); return "ok"; }
+  if (ok) { ok.focus(); return "ok"; }
+  return "blocked";
+}
+function dialogSubmit(d) {
+  if (d.id === "listDialog") { $("#listForm").requestSubmit(); return "ok"; }
+  if (d.id === "reviewDialog") return focusReviewConfirm();
+  return "blocked";
+}
+
+function toggleShortcuts() {
+  const d = $("#keysDialog");
+  if (d.open) { d.close(); return "ok"; }
+  if (openDialog()) return "blocked";
+  closePopover();
+  renderKeys();
+  d.showModal();
+  return "ok";
+}
+
+const COMMANDS = {
+  "search.focus": () => { $("#q").focus(); $("#q").select(); return "ok"; },
+  "list.new": () => { if (jobRunning()) return "blocked"; openListDialog(null, { ids: [...S.sel] }); return "ok"; },
+  "draft.preview": () => {
+    if (jobRunning()) { $("#reviewDialog").showModal(); renderProgress(S.job); return "ok"; }
+    if (!summary().total) return "blocked";
+    openReview(null); return "ok";
+  },
+  "github.refresh": () => {
+    if (jobRunning()) return "blocked";
+    if (summary().total) { toast(t("refreshBlocked"), false); return "blocked"; }
+    if ($("#btnRefresh").disabled) return "blocked";
+    $("#btnRefresh").click(); return "ok";
+  },
+  "backups.open": () => { openBackups(); return "ok"; },
+  "draft.discard": () => { if (jobRunning() || !summary().total) return "blocked"; $("#btnDiscard").click(); return "ok"; },
+  "edit.undo": () => { if (!S.undo.length) return "blocked"; undo(); return "ok"; },
+  "edit.redo": () => { if (!S.redo.length) return "blocked"; redo(); return "ok"; },
+  "edit.selectAll": () => { S.visible.forEach(id => S.sel.add(id)); renderSelection(); return "ok"; },
+  "view.all": () => { setView("all"); return "ok"; },
+  "view.none": () => { setView("none"); return "ok"; },
+  "view.unstar": () => { if (!S.unstar.size) return "blocked"; setView("unstar"); return "ok"; },
+  "chat.toggle": () => {
+    const opening = !CHAT.open;
+    toggleChat(opening);
+    if (!opening) $("#btnChat").focus();
+    return "ok";
+  },
+  "help.shortcuts": toggleShortcuts,
+};
+// The single entry point for keys and menus. Returns "ok", "native" (a text field has the focus:
+// let the system edit the text), "blocked" (not possible now; nothing happens, no beep),
+// "unready" (still starting) or "unknown".
+function runCommand(id, source) {
+  if (!Object.prototype.hasOwnProperty.call(COMMANDS, id)) return "unknown";
+  if ($("#app").hidden) return "unready";
+  if (id.startsWith("edit.") && isTyping()) return "native";
+  const m = modal();
+  if (id === "help.shortcuts") return COMMANDS[id]();
+  if (id === "draft.preview" && m === "review") return focusReviewConfirm();
+  if (m !== "none") return "blocked";
+  if (pop) closePopover();
+  return COMMANDS[id]();
+}
+window.starshelfCommand = (id, source) => runCommand(String(id), source === "key" ? "key" : "menu");
+
+// Esc closes one layer at a time.
+function escLayer(e) {
+  if (pop) { e.preventDefault(); closePopover(); return; }
+  if (openDialog()) return;                                   // the dialog's own cancel closes it
+  const a = document.activeElement, q = $("#q");
+  if (a === q) {
+    e.preventDefault();
+    if (q.value) { q.value = ""; S.q = ""; renderMain(); } else q.blur();
     return;
   }
-  if (document.querySelector("dialog[open]")) return;
-  if (isTyping()) return;
-  if (e.key === "/" && !mod) { e.preventDefault(); $("#q").focus(); $("#q").select(); }
-  else if (mod && e.key.toLowerCase() === "z" && !e.shiftKey) { e.preventDefault(); undo(); }
-  else if ((mod && e.key.toLowerCase() === "z" && e.shiftKey) || (e.ctrlKey && e.key.toLowerCase() === "y")) { e.preventDefault(); redo(); }
-  else if (mod && e.key.toLowerCase() === "a") { e.preventDefault(); S.visible.forEach(id => S.sel.add(id)); renderSelection(); }
+  if (CHAT.open && $("#chat").contains(a)) { e.preventDefault(); toggleChat(false); $("#btnChat").focus(); return; }
+  if (S.sel.size) { e.preventDefault(); S.sel.clear(); renderSelection(); return; }
+  e.preventDefault();                                         // nothing to close: no system beep
+}
+
+document.addEventListener("keydown", e => {
+  if (e.isComposing || e.keyCode === 229) return;             // an input method is composing text
+  if (e.key === "Escape") { escLayer(e); return; }
+  const k = findKey(e);
+  if (e.repeat && !(k && (k.id === "edit.undo" || k.id === "edit.redo"))) return;
+  const d = openDialog();
+  if (d) {
+    if (k && k.id === "draft.preview") { e.preventDefault(); dialogSubmit(d); }
+    else if (k && k.id === "help.shortcuts" && d.id === "keysDialog") { e.preventDefault(); d.close(); }
+    return;
+  }
+  if (pop || !k) return;
+  if (isTyping()) {
+    if (!WHILE_TYPING.has(k.id) || !k.keys.some(b => (b.mod || b.ctrl) && matches(b, e))) return;
+    if (k.id === "draft.preview" && document.activeElement === $("#chatInput")) return;   // the input sends
+  }
+  e.preventDefault();
+  runCommand(k.id, "key");
 });
+
+// ⌘/ cheat sheet, generated from KEYS.
+function keyCap(b) {
+  const name = b.code ? b.code.replace("Digit", "") : b.key === "Enter" ? (IS_MAC ? "↩" : "Enter")
+    : b.key === "Escape" ? (IS_MAC ? "⎋" : "Esc") : b.key.length === 1 ? b.key.toUpperCase() : b.key;
+  if (IS_MAC) return (b.ctrl ? "⌃" : "") + (b.shift ? "⇧" : "") + (b.mod ? "⌘" : "") + name;
+  return [b.ctrl || b.mod ? "Ctrl" : "", b.shift ? "Shift" : "", name].filter(Boolean).join("+");
+}
+function renderKeys() {
+  const body = $("#kdBody");
+  body.replaceChildren();
+  for (const group of ["kGroupGeneral", "kGroupView", "kGroupEdit", "kGroupDialogs"]) {
+    body.append(h("h3", {}, t(group)));
+    for (const k of KEYS.filter(x => x.group === group)) {
+      const appOnly = !IN_APP && k.keys.some(b => b.app);
+      body.append(h("div", { class: "krow", dataset: { id: k.id } },
+        h("span", { class: "klabel" }, t(k.label)),
+        appOnly ? h("span", { class: "kapp" }, t("kAppOnly")) : null,
+        h("span", { class: "kkeys" }, k.keys.map(b => h("kbd", { class: b.app && !IN_APP ? "off" : null }, keyCap(b))))));
+    }
+  }
+}
+$("#kdClose").addEventListener("click", () => $("#keysDialog").close());
+$(".search kbd").textContent = IN_APP ? (IS_MAC ? "⌘F" : "Ctrl+F") : "/";
+
+// The app's menus follow the page: it reports its state (throttled to one message per frame).
+let stateQueued = false;
+function reportState() {
+  if (!IN_APP || stateQueued) return;
+  stateQueued = true;
+  requestAnimationFrame(() => {
+    stateQueued = false;
+    const ready = !$("#app").hidden;
+    const view = SPECIAL.has(S.view) ? S.view : "list";
+    try {
+      window.webkit.messageHandlers.starshelf.postMessage({ state: {
+        v: 1, ready, canUndo: S.undo.length > 0, canRedo: S.redo.length > 0,
+        changes: ready ? summary().total : 0, running: jobRunning(), modal: modal(), chatOpen: !!CHAT.open,
+        view, hasUnstar: S.unstar.size > 0, typing: !!isTyping(),
+      } });
+    } catch (_) {}
+  });
+}
+document.addEventListener("focusin", reportState);
+document.addEventListener("focusout", reportState);
+const dialogWatch = new MutationObserver(reportState);
+document.querySelectorAll("dialog").forEach(d => dialogWatch.observe(d, { attributes: true, attributeFilter: ["open"] }));
 
 // ------------------------------------------------------------------ boot
 async function boot() {

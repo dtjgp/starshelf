@@ -1,16 +1,16 @@
 {
   "fill": {
     "linear-gradient": [
-      "srgb:0.21176,0.26667,0.42353,1.00000",
-      "srgb:0.08235,0.10980,0.17647,1.00000"
+      "srgb:0.15294,0.29412,0.65882,1.00000",
+      "srgb:0.05098,0.07451,0.13333,1.00000"
     ],
     "orientation": {
       "start": {
-        "x": 0.5,
+        "x": 0.35,
         "y": 0
       },
       "stop": {
-        "x": 0.5,
+        "x": 0.65,
         "y": 1
       }
     }
@@ -20,16 +20,16 @@
       "appearance": "dark",
       "value": {
         "linear-gradient": [
-          "srgb:0.11765,0.14118,0.21176,1.00000",
-          "srgb:0.03922,0.04706,0.07843,1.00000"
+          "srgb:0.09412,0.18039,0.42353,1.00000",
+          "srgb:0.02745,0.03922,0.07451,1.00000"
         ],
         "orientation": {
           "start": {
-            "x": 0.5,
+            "x": 0.35,
             "y": 0
           },
           "stop": {
-            "x": 0.5,
+            "x": 0.65,
             "y": 1
           }
         }
@@ -38,11 +38,11 @@
   ],
   "groups": [
     {
-      "name": "Gold star",
+      "name": "Hero star",
       "layers": [
         {
-          "image-name": "gold-star.svg",
-          "name": "gold-star",
+          "image-name": "hero-star.svg",
+          "name": "hero-star",
           "fill-specializations": [
             {
               "appearance": "tinted",
@@ -88,18 +88,12 @@
       }
     },
     {
-      "name": "Shelves",
+      "name": "Glass shelves",
       "layers": [
         {
           "image-name": "shelves.svg",
           "name": "shelves",
           "fill-specializations": [
-            {
-              "appearance": "dark",
-              "value": {
-                "solid": "srgb:0.80784,0.82353,0.87059,1.00000"
-              }
-            },
             {
               "appearance": "tinted",
               "value": {
@@ -111,6 +105,29 @@
       ],
       "shadow": {
         "kind": "neutral",
+        "opacity": 0.4
+      },
+      "translucency": {
+        "enabled": true,
+        "value": 0.35
+      }
+    },
+    {
+      "name": "Cobalt glow",
+      "layers": [
+        {
+          "image-name": "glow.svg",
+          "name": "glow",
+          "hidden-specializations": [
+            {
+              "appearance": "tinted",
+              "value": true
+            }
+          ]
+        }
+      ],
+      "shadow": {
+        "kind": "none",
         "opacity": 0.5
       },
       "translucency": {

@@ -936,6 +936,247 @@ with sync_playwright() as p:
     check("in a browser the page has no in-app class", not plain.evaluate("document.documentElement.classList.contains('in-app')"))
     plain.context.close()
     check("no JS errors or missing strings (PR #2 checks)", not errors, "\n".join(errors[:10]))
+
+    # ---------------------------------------------------------------- PR #3: shortcuts, command bridge, state (K1-K16)
+    APP_INIT = ("window.webkit = { messageHandlers: { starshelf: { postMessage: m => "
+                "(window.__posted = window.__posted || []).push(JSON.parse(JSON.stringify(m))) } } };")
+
+    def open_page(app_mode: bool, locale: str = "zh-CN"):
+        c = browser.new_context(viewport={"width": 1440, "height": 900}, locale=locale)
+        if app_mode:
+            c.add_init_script(APP_INIT)
+        pg = c.new_page()
+        pg.on("pageerror", lambda e: errors.append(f"K pageerror: {e}"))
+        pg.on("console", lambda m: (m.type == "error" or "missing string" in m.text) and errors.append(f"K console: {m.text}"))
+        pg.goto(URL)
+        expect(pg.locator("#app")).to_be_visible(timeout=15000)
+        clean(pg)
+        return c, pg
+
+    def fire(pg, sel, init: dict) -> bool:
+        """Dispatch a synthetic keydown on ``sel`` (or the focused element); True if the page called preventDefault."""
+        return pg.evaluate("""([sel, init]) => { const el = sel ? document.querySelector(sel) : (document.activeElement || document.body);
+            const ev = new KeyboardEvent("keydown", Object.assign({ bubbles: true, cancelable: true }, init));
+            el.dispatchEvent(ev); return ev.defaultPrevented; }""", [sel, init])
+
+    def last_state(pg) -> dict:
+        pg.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
+        return pg.evaluate("(() => { const s = (window.__posted || []).filter(m => m.state); return s.length ? s[s.length - 1].state : {}; })()")
+
+    def change(pg, row: int, opt: int = 0) -> None:
+        pg.locator("#rows .row").nth(row).locator("[data-act=pick-lists]").click()
+        pg.locator("#popover .opt").nth(opt).click()
+        pg.keyboard.press("Escape")
+        pg.locator("#toast").evaluate("el => el.hidden = true")
+
+    n_changes = lambda pg: int(pg.locator("#changeCount").inner_text())  # noqa: E731
+    focused = lambda pg: pg.evaluate("document.activeElement ? (document.activeElement.id || document.activeElement.tagName) : ''")  # noqa: E731
+
+    bc, bp = open_page(False)
+    IS_MAC = bp.evaluate("/Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent || '')")
+    M, MK = ("Meta", "metaKey") if IS_MAC else ("Control", "ctrlKey")
+    # K1 "/" focuses the search box; inside it "/" is typed
+    bp.locator("body").click(position={"x": 700, "y": 10})
+    bp.keyboard.press("/")
+    first = focused(bp)
+    bp.keyboard.press("/")
+    check("K1 / focuses #q, and a second / is typed into it", first == "q" and bp.locator("#q").input_value() == "/",
+          f"{first} {bp.locator('#q').input_value()!r}")
+    bp.keyboard.press("Escape"); bp.keyboard.press("Escape")
+    # K2 (browser) app-only keys are left to the browser
+    check("K2 browser: ⌘F, ⌘1, ⌘N, ⌘R are not taken from the browser",
+          not any(fire(bp, "body", {"key": k, "code": c, MK: True}) for k, c in (("f", "KeyF"), ("1", "Digit1"), ("n", "KeyN"), ("r", "KeyR"))))
+    # K13 cheat sheet in the browser: 14 rows, app-only rows marked, closes with Esc and ⌘/
+    bp.keyboard.press(f"{M}+Slash")
+    kd = bp.locator("#keysDialog")
+    rows_k = kd.locator(".krow")
+    check("K13 ⌘/ opens the cheat sheet with one row per registry entry", kd.is_visible() and rows_k.count() == 14, str(rows_k.count()))
+    check("K13 browser marks the 6 app-only rows", kd.locator(".krow .kapp").count() == 6
+          and "仅在 Starshelf App 中可用" in kd.inner_text() and kd.locator("kbd.off").count() == 6, kd.inner_text()[:300])
+    bp.keyboard.press("Escape")
+    closed_esc = not kd.is_visible()
+    bp.keyboard.press(f"{M}+Slash"); bp.keyboard.press(f"{M}+Slash")
+    check("K13 Esc and ⌘/ close the cheat sheet", closed_esc and not kd.is_visible())
+    bp.select_option("#uiLang", "en")
+    bp.keyboard.press(f"{M}+Slash")
+    en_text = kd.inner_text()
+    check("K13 English cheat sheet has no Chinese", "Keyboard shortcuts" in en_text and "Only in the Starshelf app" in en_text
+          and not re.search(r"[\u4e00-\u9fff]", en_text), en_text[:200])
+    bp.keyboard.press("Escape")
+    bp.select_option("#uiLang", "zh")
+    bc.close()
+
+    ac, kp = open_page(True)
+    check("in the app the search hint shows ⌘F", kp.locator(".search kbd").inner_text() in ("⌘F", "Ctrl+F"))
+    # K2 (app) ⌘F focuses and selects the search box, also from the chat input
+    kp.fill("#q", "abc"); kp.locator("#q").blur()
+    kp.keyboard.press(f"{M}+f")
+    sel_all = kp.evaluate("[document.activeElement.id, document.activeElement.selectionStart, document.activeElement.selectionEnd]")
+    kp.keyboard.press("Escape"); kp.keyboard.press("Escape")
+    kp.click("#btnChat"); kp.locator("#chatInput").focus()
+    kp.keyboard.press(f"{M}+f")
+    check("K2 app: ⌘F focuses #q and selects its text, also from #chatInput", sel_all == ["q", 0, 3] and focused(kp) == "q", str(sel_all))
+    kp.keyboard.press("Escape")
+    kp.click("#chatClose")
+    # K3 ⌘N opens the list dialog; with a selection it offers to add them; ⌘↩ submits through validation
+    kp.locator("#rows .row").first.locator("input[type=checkbox]").check()
+    kp.keyboard.press(f"{M}+n")
+    ld = kp.locator("#listDialog")
+    with_sel = ld.is_visible() and kp.locator("#ldWithWrap").is_visible()
+    kp.keyboard.press(f"{M}+Enter")
+    empty_err = kp.locator("#ldErr").is_visible() and ld.is_visible()
+    kp.fill("#ldName", "Shortcut List")
+    kp.keyboard.press(f"{M}+Enter")
+    check("K3 ⌘N opens the list dialog (with 'also add'), ⌘↩ validates then saves", with_sel and empty_err and not ld.is_visible()
+          and kp.locator("#lists .litem", has_text="Shortcut List").count() == 1, f"{with_sel} {empty_err}")
+    clean(kp)
+    # K4 ⌘1/⌘2 switch views; ⌘3 without marks does nothing
+    title = lambda: kp.locator("#viewTitle").inner_text()  # noqa: E731
+    kp.keyboard.press(f"{M}+2"); t2 = title()
+    kp.keyboard.press(f"{M}+3"); t3 = title()
+    kp.keyboard.press(f"{M}+1"); t1 = title()
+    check("K4 ⌘2 / ⌘3 (no marks: no change) / ⌘1", t2 == "不在任何列表" and t3 == "不在任何列表" and t1 == "全部 star", f"{t2} {t3} {t1}")
+    # K5 ⌘I opens the drawer with the focus in the input; again closes it and returns the focus
+    kp.keyboard.press(f"{M}+i")
+    opened = kp.locator("#chat").is_visible() and focused(kp) == "chatInput" and kp.locator("#btnChat").get_attribute("aria-pressed") == "true"
+    kp.keyboard.press(f"{M}+i")
+    check("K5 ⌘I toggles the AI drawer and moves the focus", opened and kp.locator("#chat").is_hidden()
+          and focused(kp) == "btnChat" and kp.locator("#btnChat").get_attribute("aria-pressed") == "false")
+    # K6 ⌘↩ previews only when there are changes
+    kp.locator("body").click(position={"x": 700, "y": 10})
+    kp.keyboard.press(f"{M}+Enter")
+    no_dialog = kp.evaluate("!document.querySelector('dialog[open]')")
+    change(kp, 0)
+    kp.keyboard.press(f"{M}+Enter")
+    expect(kp.locator("#rvBody h2")).to_have_text("确认要写入 GitHub 的修改", timeout=15000)
+    check("K6 ⌘↩: nothing with 0 changes, the preview with changes", no_dialog)
+    kp.keyboard.press("Escape")
+    clean(kp)
+    # K7 in the preview ⌘↩ only moves the focus (checkbox, then apply button); nothing is written
+    muts = g.mutations
+    kp.locator("#rows .row").nth(3).locator("input[type=checkbox]").check()
+    kp.click("#bUnstar")
+    kp.locator("#toast").evaluate("el => el.hidden = true")
+    kp.keyboard.press(f"{M}+Enter")
+    expect(kp.locator("#rvUnstarOk")).to_be_visible(timeout=15000)
+    kp.keyboard.press(f"{M}+Enter")
+    f1 = focused(kp)
+    kp.locator("#rvUnstarOk").check()
+    kp.keyboard.press(f"{M}+Enter")
+    f2 = kp.evaluate("document.activeElement.matches('#rvActions button.primary')")
+    kp.wait_for_timeout(300)
+    check("K7 ⌘↩ in the preview focuses the confirmation, then Apply, and never writes", f1 == "rvUnstarOk" and f2
+          and g.mutations == muts and kp.locator("#rvBody h2").inner_text() == "确认要写入 GitHub 的修改", f"{f1} {f2} {g.mutations - muts}")
+    kp.keyboard.press("Escape")
+    clean(kp)
+    # K8 ⌘R: blocked with changes (toast), refreshes without
+    change(kp, 0)
+    kp.keyboard.press(f"{M}+r")
+    blocked_toast = kp.locator("#toastMsg").inner_text()
+    clean(kp)
+    kp.keyboard.press(f"{M}+r")
+    expect(kp.locator("#toastMsg")).to_have_text("已从 GitHub 重新读取", timeout=15000)
+    check("K8 ⌘R is blocked while changes are unapplied", blocked_toast.startswith("有未应用的修改时不能重新读取"), blocked_toast)
+    clean(kp)
+    # K9 in text fields ⌘Z / ⌘A stay native
+    change(kp, 0)
+    before = (n_changes(kp), kp.locator("#countLabel").inner_text())
+    kp.click("#btnChat")
+    native_ok = []
+    for sel in ("#q", "#chatInput"):
+        kp.locator(sel).focus()
+        native_ok += [not fire(kp, None, {"key": "z", "code": "KeyZ", MK: True}), not fire(kp, None, {"key": "a", "code": "KeyA", MK: True})]
+    kp.click("#chatClose")
+    kp.keyboard.press(f"{M}+n")
+    kp.locator("#ldName").focus()
+    native_ok += [not fire(kp, None, {"key": "z", "code": "KeyZ", MK: True}), not fire(kp, None, {"key": "a", "code": "KeyA", MK: True})]
+    kp.keyboard.press("Escape")
+    check("K9 ⌘Z/⌘A in #q, #chatInput and #ldName are left to the text field", all(native_ok)
+          and (n_changes(kp), kp.locator("#countLabel").inner_text()) == before, f"{native_ok} {before}")
+    # K10 IME composition: no search focus, no send, no close, no preview
+    kp.locator("body").click(position={"x": 700, "y": 10})
+    ime_slash = fire(kp, "body", {"key": "/", "isComposing": True})
+    ime_preview = fire(kp, "body", {"key": "Enter", MK: True, "isComposing": True})
+    kp.click("#btnChat")
+    kp.fill("#chatInput", "你好")
+    sent_before = kp.locator("#chatLog .msg.me").count()
+    for init in ({"key": "Enter", "isComposing": True}, {"key": "Enter", "keyCode": 229}, {"key": "Escape", "isComposing": True},
+                 {"key": "Enter", MK: True, "isComposing": True}):
+        fire(kp, "#chatInput", init)
+    check("K10 IME composition keys do nothing", not ime_slash and not ime_preview and focused(kp) == "chatInput"
+          and kp.locator("#chatLog .msg.me").count() == sent_before and kp.locator("#chat").is_visible()
+          and kp.evaluate("!document.querySelector('dialog[open]')") and kp.locator("#chatInput").input_value() == "你好")
+    kp.fill("#chatInput", "")
+    kp.click("#chatClose")
+    # K11 an open dialog blocks the page shortcuts
+    c0, v0 = n_changes(kp), kp.locator("#viewTitle").inner_text()
+    kp.keyboard.press(f"{M}+n")
+    kp.locator("#ldDesc").focus()
+    for k in (f"{M}+z", f"{M}+2", f"{M}+Slash"):
+        kp.keyboard.press(k)
+    check("K11 with a dialog open ⌘Z, ⌘2 and ⌘/ do nothing", n_changes(kp) == c0 and kp.locator("#viewTitle").inner_text() == v0
+          and kp.locator("#listDialog").is_visible() and not kp.locator("#keysDialog").is_visible())
+    kp.keyboard.press("Escape")
+    clean(kp)
+    # K12 Esc closes one layer at a time
+    kp.locator("#rows .row").nth(1).locator("input[type=checkbox]").check()
+    kp.click("#btnChat")
+    kp.locator("#rows .row").nth(2).locator("[data-act=pick-lists]").click()
+    layers = []
+    kp.keyboard.press("Escape"); layers.append(kp.locator("#popover").is_hidden() and kp.locator("#chat").is_visible())
+    kp.keyboard.press(f"{M}+n"); kp.keyboard.press("Escape")
+    layers.append(kp.locator("#listDialog").is_hidden() and kp.locator("#chat").is_visible())
+    kp.fill("#q", "zzz")
+    kp.keyboard.press("Escape"); layers.append(kp.locator("#q").input_value() == "" and focused(kp) == "q")
+    kp.keyboard.press("Escape"); layers.append(focused(kp) != "q" and kp.locator("#chat").is_visible())
+    kp.locator("#rows .row").nth(1).locator("input[type=checkbox]").check()   # the search filter dropped the hidden selection
+    kp.locator("#chatInput").focus()
+    kp.keyboard.press("Escape"); layers.append(kp.locator("#chat").is_hidden() and focused(kp) == "btnChat"
+                                               and kp.locator("#listhead").get_attribute("class").find("has-sel") >= 0)
+    kp.keyboard.press("Escape"); layers.append("has-sel" not in kp.locator("#listhead").get_attribute("class"))
+    no_esc_default = fire(kp, "body", {"key": "Escape"})
+    check("K12 Esc: popover, dialog, clear search, leave search, drawer, selection", all(layers), str(layers))
+    check("K12 Esc with nothing to close is still consumed (no beep in the app)", no_esc_default)
+    clean(kp)
+    # K14 the command bridge answers
+    cmd = lambda c: kp.evaluate("c => window.starshelfCommand(c, 'menu')", c)  # noqa: E731
+    r_view = cmd("view.none"); t_view = kp.locator("#viewTitle").inner_text()
+    r_bogus = cmd("bogus")
+    r_unstar = cmd("view.unstar")
+    kp.locator("#q").focus(); r_native = cmd("edit.undo"); kp.locator("#q").blur()
+    cmd("view.all")
+    change(kp, 0)
+    r_refresh = cmd("github.refresh")
+    check("K14 starshelfCommand returns ok / unknown / blocked / native",
+          (r_view, t_view, r_bogus, r_unstar, r_native, r_refresh) == ("ok", "不在任何列表", "unknown", "blocked", "native", "blocked"),
+          str((r_view, t_view, r_bogus, r_unstar, r_native, r_refresh)))
+    clean(kp)
+    # K15 the reported state follows the page
+    st0 = last_state(kp)
+    change(kp, 0)
+    st1 = last_state(kp)
+    kp.keyboard.press(f"{M}+n"); st2 = last_state(kp); kp.keyboard.press("Escape")
+    kp.click("#btnChat"); st3 = last_state(kp); kp.click("#chatClose")
+    check("K15 state reports: changes, canUndo, modal, chatOpen, view, ready", st0.get("v") == 1 and st0.get("ready") is True
+          and st0.get("changes") == 0 and st1.get("changes", 0) > 0 and st1.get("canUndo") is True and st2.get("modal") == "list"
+          and st3.get("chatOpen") is True and st3.get("view") == "all" and st3.get("running") is False, f"{st0} {st1} {st2} {st3}")
+    burst = kp.evaluate("""() => new Promise(r => { const n0 = (window.__posted || []).length;
+        for (let i = 0; i < 30; i++) { document.querySelector("#q").focus(); document.querySelector("#q").blur(); }
+        requestAnimationFrame(() => requestAnimationFrame(() => r((window.__posted || []).length - n0))); })""")
+    check("K15 the state is reported once per frame, not once per event (60 focus events)", 1 <= burst <= 2, str(burst))
+    clean(kp)
+    # K16 a key and a menu command each run once
+    c0 = n_changes(kp)
+    change(kp, 0, 0); c1 = n_changes(kp)
+    change(kp, 1, 1); c2 = n_changes(kp)
+    kp.locator("body").click(position={"x": 700, "y": 10})
+    kp.keyboard.press(f"{M}+z"); after_key = n_changes(kp)
+    r_menu = cmd("edit.undo"); after_menu = n_changes(kp)
+    check("K16 one ⌘Z = one undo step; one menu command = one more", c2 > c1 > c0 and after_key == c1 and r_menu == "ok"
+          and after_menu == c0, f"{c0} {c1} {c2} {after_key} {after_menu}")
+    clean(kp)
+    ac.close()
+    check("no JS errors or missing strings (PR #3 checks)", not errors, "\n".join(errors[:10]))
     browser.close()
 
 server.shutdown()

@@ -7,13 +7,20 @@
 // Language: English or Simplified Chinese. The page has the switch; it tells the app (message
 // handler "starshelf"), which keeps the choice in the user default SLLanguage and uses it for its
 // menus, dialogs and status pages, for the backend (--lang) and as the page's first-run default.
+//
+// Menus and shortcuts: keys go to the page first; the page handles its shortcuts and calls
+// preventDefault, so the menu item with the same key does not fire again. Choosing a menu item with
+// the mouse sends the command to the page (window.starshelfCommand, arguments passed separately, never
+// spliced into the script). The page reports its state (message "state"), which enables and checks
+// the menu items. Messages are accepted only from the backend's own page (main frame, 127.0.0.1,
+// the backend's port).
 
 import Cocoa
 import WebKit
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate,
-                         WKScriptMessageHandler {
+                         WKScriptMessageHandler, NSMenuItemValidation {
     private var window: NSWindow!
     private var webView: WKWebView!
     private var server: Process?
@@ -32,13 +39,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
 
     private func L(_ zh: String, _ en: String) -> String { lang == "zh" ? zh : en }
 
-    /// The page reports its language (on load and when the user switches it).
+    // MARK: - Page messages
+
+    /// What the page last reported; it decides which menu items are enabled or checked.
+    private struct PageState {
+        var ready = false, canUndo = false, canRedo = false, running = false, chatOpen = false
+        var hasUnstar = false, typing = false
+        var changes = 0
+        var modal = "none", view = "all"
+    }
+    private var page = PageState()
+
+    /// Only the backend's own page, in the main frame, may talk to the app.
+    private func trusted(_ message: WKScriptMessage) -> Bool {
+        let origin = message.frameInfo.securityOrigin
+        guard message.frameInfo.isMainFrame, let port = serverURL?.port else { return false }
+        return origin.host == "127.0.0.1" && origin.port == port
+    }
+
+    /// The page reports its language (on load and when the user switches it) and its state.
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-        guard let body = message.body as? [String: Any], let new = body["lang"] as? String,
-              new == "zh" || new == "en" else { return }
-        if new != UserDefaults.standard.string(forKey: "SLLanguage") {
+        guard trusted(message), let body = message.body as? [String: Any] else { return }
+        if let new = body["lang"] as? String, new == "zh" || new == "en",
+           new != UserDefaults.standard.string(forKey: "SLLanguage") {
             UserDefaults.standard.set(new, forKey: "SLLanguage")
             buildMenu()
+        }
+        if let st = body["state"] as? [String: Any] {
+            var next = PageState()
+            next.ready = st["ready"] as? Bool ?? false
+            if (st["v"] as? Int) == 1 {   // unknown versions: only "ready" is read
+                next.canUndo = st["canUndo"] as? Bool ?? false
+                next.canRedo = st["canRedo"] as? Bool ?? false
+                next.running = st["running"] as? Bool ?? false
+                next.chatOpen = st["chatOpen"] as? Bool ?? false
+                next.hasUnstar = st["hasUnstar"] as? Bool ?? false
+                next.typing = st["typing"] as? Bool ?? false
+                next.changes = st["changes"] as? Int ?? 0
+                if let m = st["modal"] as? String, ["none", "list", "review", "backup", "shortcuts", "other"].contains(m) { next.modal = m }
+                if let v = st["view"] as? String, ["all", "none", "unstar", "list"].contains(v) { next.view = v }
+            }
+            page = next
         }
     }
 
@@ -271,7 +312,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        page = PageState()
         if let url = pageURL { webView.load(URLRequest(url: url)) }
+    }
+
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        page = PageState()  // menu commands stay off until the new page says it is ready
     }
 
     private func esc(_ s: String) -> String {
@@ -304,6 +350,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         <h1>\(esc(title))</h1><p>\(esc(body))</p>\(pre)
         </main></body></html>
         """
+        page = PageState()
         webView.loadHTMLString(html, baseURL: nil)
     }
 
@@ -322,60 +369,164 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         if let url = pageURL { webView.load(URLRequest(url: url)) } else { webView.reload() }
     }
 
+    // MARK: - Commands for the page
+
+    /// The only command ids the menus may send to the page.
+    private enum WebCommand: String {
+        case listNew = "list.new", draftPreview = "draft.preview", githubRefresh = "github.refresh"
+        case backupsOpen = "backups.open", draftDiscard = "draft.discard"
+        case editUndo = "edit.undo", editRedo = "edit.redo", editSelectAll = "edit.selectAll", searchFocus = "search.focus"
+        case viewAll = "view.all", viewNone = "view.none", viewUnstar = "view.unstar"
+        case chatToggle = "chat.toggle", helpShortcuts = "help.shortcuts"
+    }
+
+    @objc private func menuCommand(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String, WebCommand(rawValue: id) != nil else { return }
+        guard page.ready else { NSSound.beep(); return }
+        webView.callAsyncJavaScript(
+            "return (window.starshelfCommand ? window.starshelfCommand(id, 'menu') : 'unready');",
+            arguments: ["id": id], in: nil, in: .page) { [weak self] result in
+                // "ok" and "blocked" need nothing more ("blocked" is silent on purpose)
+                if case .success(let value) = result, let answer = value as? String, answer == "native" {
+                    MainActor.assumeIsolated { self?.forwardNative(id) }
+                }
+            }
+    }
+
+    /// A text field has the focus: let the web view do the text editing itself.
+    private func forwardNative(_ id: String) {
+        let selectors: [String: Selector] = ["edit.undo": Selector(("undo:")), "edit.redo": Selector(("redo:")),
+                                             "edit.selectAll": #selector(NSText.selectAll(_:))]
+        if let sel = selectors[id] { NSApp.sendAction(sel, to: nil, from: self) }
+    }
+
+    func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        guard item.action == #selector(menuCommand(_:)), let id = item.representedObject as? String,
+              let cmd = WebCommand(rawValue: id) else { return true }
+        let p = page, free = p.ready && p.modal == "none"
+        switch cmd {
+        case .viewAll: item.state = p.view == "all" ? .on : .off
+        case .viewNone: item.state = p.view == "none" ? .on : .off
+        case .viewUnstar: item.state = p.view == "unstar" ? .on : .off
+        case .chatToggle: item.state = p.chatOpen ? .on : .off
+        default: break
+        }
+        switch cmd {
+        case .listNew: return free && !p.running
+        case .draftPreview: return p.ready && (p.changes > 0 || p.running) && (p.modal == "none" || p.modal == "review")
+        case .githubRefresh: return free && p.changes == 0 && !p.running
+        case .backupsOpen: return free
+        case .draftDiscard: return free && p.changes > 0 && !p.running
+        case .editUndo: return p.typing || (free && p.canUndo)
+        case .editRedo: return p.typing || (free && p.canRedo)
+        case .editSelectAll: return p.typing || free
+        case .viewUnstar: return free && p.hasUnstar
+        case .searchFocus, .viewAll, .viewNone, .chatToggle: return free
+        case .helpShortcuts: return p.ready && (p.modal == "none" || p.modal == "shortcuts")
+        }
+    }
+
     @objc private func zoomIn(_ sender: Any?) { webView.pageZoom = min(webView.pageZoom + 0.1, 2.0) }
     @objc private func zoomOut(_ sender: Any?) { webView.pageZoom = max(webView.pageZoom - 0.1, 0.6) }
     @objc private func zoomReset(_ sender: Any?) { webView.pageZoom = 1.0 }
 
+    private func command(_ menu: NSMenu, _ title: String, _ id: WebCommand, _ key: String = "",
+                         _ mods: NSEvent.ModifierFlags = .command) {
+        let item = menu.addItem(withTitle: title, action: #selector(menuCommand(_:)), keyEquivalent: key)
+        item.keyEquivalentModifierMask = mods
+        item.representedObject = id.rawValue
+        item.target = self
+    }
+
+    @discardableResult
+    private func native(_ menu: NSMenu, _ title: String, _ action: Selector, _ key: String = "",
+                        _ mods: NSEvent.ModifierFlags = .command, target: AnyObject? = nil) -> NSMenuItem {
+        let item = menu.addItem(withTitle: title, action: action, keyEquivalent: key)
+        item.keyEquivalentModifierMask = mods
+        item.target = target
+        return item
+    }
+
+    private func submenu(_ main: NSMenu, _ menu: NSMenu) {
+        let item = NSMenuItem()
+        item.submenu = menu
+        main.addItem(item)
+    }
+
     private func buildMenu() {
         let main = NSMenu()
 
-        let appMenu = NSMenu()
-        appMenu.addItem(withTitle: L("关于 Starshelf", "About Starshelf"),
-                        action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
-        appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: L("在访达中显示数据文件夹", "Show Data Folder in Finder"),
-                        action: #selector(showDataFolder(_:)), keyEquivalent: "")
-        appMenu.addItem(withTitle: L("在浏览器中打开", "Open in Browser"), action: #selector(openInBrowser(_:)), keyEquivalent: "")
-        appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: L("隐藏 Starshelf", "Hide Starshelf"), action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
-        appMenu.addItem(withTitle: L("退出 Starshelf", "Quit Starshelf"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-        let appItem = NSMenuItem()
-        appItem.submenu = appMenu
-        main.addItem(appItem)
+        let app = NSMenu()
+        native(app, L("关于 Starshelf", "About Starshelf"), #selector(NSApplication.orderFrontStandardAboutPanel(_:)))
+        app.addItem(.separator())
+        native(app, L("在访达中显示数据文件夹", "Show Data Folder in Finder"), #selector(showDataFolder(_:)), target: self)
+        native(app, L("在浏览器中打开", "Open in Browser"), #selector(openInBrowser(_:)), target: self)
+        app.addItem(.separator())
+        native(app, L("隐藏 Starshelf", "Hide Starshelf"), #selector(NSApplication.hide(_:)), "h")
+        native(app, L("隐藏其他", "Hide Others"), #selector(NSApplication.hideOtherApplications(_:)), "h", [.command, .option])
+        native(app, L("全部显示", "Show All"), #selector(NSApplication.unhideAllApplications(_:)))
+        app.addItem(.separator())
+        native(app, L("退出 Starshelf", "Quit Starshelf"), #selector(NSApplication.terminate(_:)), "q")
+        submenu(main, app)
 
-        // The page handles ⌘Z / ⇧⌘Z / ⌘A itself; these items make them (and copy/paste) work in text fields.
+        let file = NSMenu(title: L("文件", "File"))
+        command(file, L("新建列表…", "New List…"), .listNew, "n")
+        file.addItem(.separator())
+        command(file, L("预览修改…", "Preview Changes…"), .draftPreview, "\r")
+        command(file, L("从 GitHub 重新读取", "Refresh from GitHub"), .githubRefresh, "r")
+        command(file, L("备份与恢复…", "Backups and Restore…"), .backupsOpen)
+        file.addItem(.separator())
+        command(file, L("放弃全部修改", "Discard All Changes"), .draftDiscard)
+        file.addItem(.separator())
+        native(file, L("关闭窗口", "Close Window"), #selector(NSWindow.performClose(_:)), "w")
+        submenu(main, file)
+
+        // Undo, redo and select all go to the page; in a text field the page answers "native" and the
+        // web view edits the text. Cut, copy and paste are always native.
         let edit = NSMenu(title: L("编辑", "Edit"))
-        edit.addItem(withTitle: L("撤销", "Undo"), action: Selector(("undo:")), keyEquivalent: "z")
-        let redo = edit.addItem(withTitle: L("重做", "Redo"), action: Selector(("redo:")), keyEquivalent: "z")
-        redo.keyEquivalentModifierMask = [.command, .shift]
+        command(edit, L("撤销", "Undo"), .editUndo, "z")
+        command(edit, L("重做", "Redo"), .editRedo, "z", [.command, .shift])
         edit.addItem(.separator())
-        edit.addItem(withTitle: L("剪切", "Cut"), action: #selector(NSText.cut(_:)), keyEquivalent: "x")
-        edit.addItem(withTitle: L("拷贝", "Copy"), action: #selector(NSText.copy(_:)), keyEquivalent: "c")
-        edit.addItem(withTitle: L("粘贴", "Paste"), action: #selector(NSText.paste(_:)), keyEquivalent: "v")
-        edit.addItem(withTitle: L("全选", "Select All"), action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
-        let editItem = NSMenuItem()
-        editItem.submenu = edit
-        main.addItem(editItem)
+        native(edit, L("剪切", "Cut"), #selector(NSText.cut(_:)), "x")
+        native(edit, L("拷贝", "Copy"), #selector(NSText.copy(_:)), "c")
+        native(edit, L("粘贴", "Paste"), #selector(NSText.paste(_:)), "v")
+        command(edit, L("全选", "Select All"), .editSelectAll, "a")
+        edit.addItem(.separator())
+        command(edit, L("查找仓库", "Find Repositories"), .searchFocus, "f")
+        submenu(main, edit)
 
         let view = NSMenu(title: L("显示", "View"))
-        view.addItem(withTitle: L("重新载入", "Reload"), action: #selector(reloadPage(_:)), keyEquivalent: "r")
+        command(view, L("全部 star", "All Stars"), .viewAll, "1")
+        command(view, L("不在任何列表", "In No List"), .viewNone, "2")
+        command(view, L("将取消 star", "To Be Unstarred"), .viewUnstar, "3")
         view.addItem(.separator())
-        view.addItem(withTitle: L("实际大小", "Actual Size"), action: #selector(zoomReset(_:)), keyEquivalent: "0")
-        view.addItem(withTitle: L("放大", "Zoom In"), action: #selector(zoomIn(_:)), keyEquivalent: "+")
-        view.addItem(withTitle: L("缩小", "Zoom Out"), action: #selector(zoomOut(_:)), keyEquivalent: "-")
-        let viewItem = NSMenuItem()
-        viewItem.submenu = view
-        main.addItem(viewItem)
+        command(view, L("AI 助手", "AI Assistant"), .chatToggle, "i")
+        view.addItem(.separator())
+        native(view, L("实际大小", "Actual Size"), #selector(zoomReset(_:)), "0", target: self)
+        native(view, L("放大", "Zoom In"), #selector(zoomIn(_:)), "+", target: self)
+        let zoomEq = native(view, L("放大", "Zoom In"), #selector(zoomIn(_:)), "=", target: self)
+        zoomEq.isHidden = true                      // ⌘= also zooms in (same key as + without shift)
+        zoomEq.allowsKeyEquivalentWhenHidden = true
+        native(view, L("缩小", "Zoom Out"), #selector(zoomOut(_:)), "-", target: self)
+        view.addItem(.separator())
+        native(view, L("重新载入页面", "Reload Page"), #selector(reloadPage(_:)), "r", [.command, .option], target: self)
+        native(view, L("进入全屏幕", "Enter Full Screen"), #selector(NSWindow.toggleFullScreen(_:)), "f", [.command, .control])
+        submenu(main, view)
 
         let win = NSMenu(title: L("窗口", "Window"))
-        win.addItem(withTitle: L("最小化", "Minimize"), action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
-        win.addItem(withTitle: L("关闭", "Close"), action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
-        let winItem = NSMenuItem()
-        winItem.submenu = win
-        main.addItem(winItem)
+        native(win, L("最小化", "Minimize"), #selector(NSWindow.performMiniaturize(_:)), "m")
+        native(win, L("缩放", "Zoom"), #selector(NSWindow.performZoom(_:)))
+        win.addItem(.separator())
+        native(win, L("前置全部窗口", "Bring All to Front"), #selector(NSApplication.arrangeInFront(_:)))
+        submenu(main, win)
+
+        let help = NSMenu(title: L("帮助", "Help"))
+        command(help, L("键盘快捷键", "Keyboard Shortcuts"), .helpShortcuts, "/")
+        submenu(main, help)
 
         NSApp.mainMenu = main
         NSApp.windowsMenu = win
+        NSApp.helpMenu = help
     }
 }
 
