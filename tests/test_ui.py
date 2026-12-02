@@ -142,8 +142,11 @@ def contrast_report(pg) -> list[str]:
       return bad; }""", PALETTE)
 
 
-def gold_hits(pg) -> list[str]:
-    """Rendered elements (and ::before/::after) that paint gold or gold-soft and are not change markers."""
+def gold_hits(pg, ok: str = GOLD_OK) -> list[str]:
+    """Rendered elements (and ::before/::after) that paint gold or gold-soft and are not change markers.
+
+    With ok="" nothing may paint gold (a clean view, where #changeCount shows a neutral 0).
+    """
     return pg.evaluate("ok => {" + JS_COLOR + r"""
       const key = c => c ? c.slice(0, 3).map(Math.round).join(",") : "";
       const golds = [key(tok("var(--gold)")), key(tok("var(--gold-soft)"))]; probe.remove();
@@ -157,16 +160,17 @@ def gold_hits(pg) -> list[str]:
           const vals = [cs.backgroundColor, cs.boxShadow];
           if (el.textContent.trim() && !ps) vals.push(cs.color);
           if (el instanceof SVGElement) vals.push(cs.fill, cs.stroke);
-          if (cs.borderTopStyle !== "none" && parseFloat(cs.borderTopWidth) > 0) vals.push(cs.borderTopColor);
+          for (const side of ["Top", "Right", "Bottom", "Left"])
+            if (cs[`border${side}Style`] !== "none" && parseFloat(cs[`border${side}Width`]) > 0) vals.push(cs[`border${side}Color`]);
           if (cs.outlineStyle !== "none" && parseFloat(cs.outlineWidth) > 0) vals.push(cs.outlineColor);
           const hit = vals.some(v => { const all = (v || "").match(/rgba?\([^)]+\)|color\(srgb [^)]+\)/g) || [];
             return all.some(x => { const c = parse(x); return c && c[3] > 0 && golds.includes(key(c)); }); });
           if (!hit) continue;
-          const allowed = el.closest(ok) || (ps === "::before" && el.matches(".row.changed"));
+          const allowed = ok && (el.closest(ok) || (ps === "::before" && el.matches(".row.changed")));
           if (!allowed) out.push((el.id ? "#" + el.id : el.tagName.toLowerCase() + "." + String(el.className.baseVal ?? el.className).split(" ").join(".")) + (ps || ""));
         }
       }
-      return [...new Set(out)]; }""", GOLD_OK)
+      return [...new Set(out)]; }""", ok)
 
 
 def layout(pg) -> dict:
@@ -238,7 +242,10 @@ check("V10 showPage uses the system font and a monochrome star", "-apple-system"
       and "--gold" not in show_page.group(1) if show_page else False)
 check("D6 transparent unified titlebar and matching window colours", all(x in SWIFT_SRC for x in (
       "titlebarAppearsTransparent = true", "titleVisibility = .hidden", "titlebarSeparatorStyle = .none",
-      "underPageBackgroundColor", "0x151A23", "0xFFFFFF")))
+      "underPageBackgroundColor")) and re.search(
+      r"panelColor = NSColor\(name:.*?hex\(dark \? 0x(\w{6}) : 0x(\w{6})\)", SWIFT_SRC, re.S) is not None
+      and [x.upper() for x in re.search(r"panelColor = NSColor\(name:.*?hex\(dark \? 0x(\w{6}) : 0x(\w{6})\)", SWIFT_SRC, re.S).groups()]
+      == [html_d["--panel"].lstrip("#"), html_l["--panel"].lstrip("#")])
 STR_SRC = re.search(r"const STR = (\{.*?\n\});\n", HTML_SRC, re.S).group(1)
 USED_KEYS = set(re.findall(r'data-i18n(?:-\w+)?="(\w+)"', HTML_SRC)) | set(re.findall(r'\bt\("(\w+)"', HTML_SRC))
 
@@ -762,11 +769,13 @@ with sync_playwright() as p:
     check("no horizontal scroll at 390px", sw <= 390, str(sw))
 
     # ---------------------------------------------------------------- PR #2: type, colour, layout, a11y
-    bad_str = browser.new_page().evaluate("""([src, used]) => {
+    str_page = browser.new_page()
+    bad_str = str_page.evaluate("""([src, used]) => {
         const q = n => n, en = (n, a) => a, enRepos = n => n;
         const S = (new Function("q", "en", "enRepos", "return " + src))(q, en, enRepos);
         const bad = Object.entries(S).filter(([k, v]) => !(Array.isArray(v) && v.length === 2 && typeof v[0] === typeof v[1])).map(([k]) => k);
         return bad.concat(used.filter(k => !(k in S)).map(k => "unknown key " + k)); }""", [STR_SRC, sorted(USED_KEYS)])
+    str_page.close()
     check("V12 every STR entry is [zh, en] and every used key exists", not bad_str, str(bad_str[:10]))
 
     for scheme in ("light", "dark"):
@@ -837,18 +846,23 @@ with sync_playwright() as p:
         check(f"V3 {scheme}: text, tokens and 14 chip colours >= 4.5:1", not bad, str(sorted(set(bad))[:12]))
         # V4/V5 gold only means "changed"
         clean(vp)
-        hits = gold_hits(vp)
-        check(f"V4 {scheme}: no gold on a clean view", not hits, str(hits[:10]))
+        hits = gold_hits(vp, ok="")
+        check(f"V4 {scheme}: no gold on a clean view (not even #changeCount)", not hits, str(hits[:10]))
         first = vp.locator("#rows .row").first
         first.locator("[data-act=pick-lists]").click()
         vp.locator("#popover .opt").first.click()
         vp.keyboard.press("Escape")
         vp.mouse.move(1, 1)
         hits = gold_hits(vp)
-        cc_gold = vp.evaluate("ok => getComputedStyle(document.querySelector('#changeCount')).backgroundColor", None)
+        cc = vp.evaluate("""() => { const p = document.createElement("span"); document.body.append(p);
+            const res = v => { p.style.color = v; return getComputedStyle(p).color; };
+            const cs = getComputedStyle(document.querySelector("#changeCount"));
+            const out = [cs.backgroundColor, res("var(--gold-soft)"), cs.color, res("var(--gold)")]; p.remove(); return out; }""")
         check(f"V5 {scheme}: after a change gold appears only on change markers", not hits
               and vp.locator("#rows .row.changed").count() >= 1 and vp.locator("#changeCount").get_attribute("data-zero") is None,
-              str(hits[:10]) + " " + cc_gold)
+              str(hits[:10]))
+        check(f"V5 {scheme}: #changeCount is gold-soft with gold text when there are changes",
+              cc[0] == cc[1] and cc[2] == cc[3], str(cc))
         if scheme == "light":
             # the toast sits over the list, not over the open drawer
             vp.click("#btnChat")
@@ -863,6 +877,18 @@ with sync_playwright() as p:
         clean(vp)
         vp.screenshot(path=str(OUT / f"20-pr2-{scheme}.png"))
         vc.close()
+
+    # English at 1440x900 with the AI drawer open: the toolbar stays on one line
+    tc = browser.new_context(viewport={"width": 1440, "height": 900}, locale="en-US")
+    tp = tc.new_page(); tp.goto(URL); expect(tp.locator("#app")).to_be_visible(timeout=15000)
+    clean(tp)
+    tp.click("#btnChat")
+    band = tp.evaluate("""() => { const r = s => document.querySelector(s).getBoundingClientRect();
+        const q = r("#q"), c = r(".toggle"), tb = r(".toolbar");
+        return { tb: tb.height, qTop: q.top, qBottom: q.bottom, cTop: c.top, cBottom: c.bottom }; }""")
+    check("M1 English toolbar stays single-line with the drawer open", band["tb"] <= 46
+          and band["cTop"] < band["qBottom"] and band["cBottom"] > band["qTop"], str(band))
+    tc.close()
 
     # V7 small window, V9 breakpoints
     for w, hgt in ((980, 800), (760, 520)):
