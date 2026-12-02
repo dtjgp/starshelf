@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import http.client
+import colorsys
 import json
+import re
 import sys
 import tempfile
 import threading
@@ -81,12 +83,172 @@ paper_hits = sorted(r["full_name"] for r in starred.values()
                     if "paper" in (r["full_name"] + " " + (r["description"] or "")).lower())
 errors: list[str] = []
 
+
+# ---------------------------------------------------------------- PR #2 design checks (V2-V14)
+ROOT = Path(__file__).resolve().parents[1]
+HTML_SRC = (ROOT / "star_lists_ui.html").read_text(encoding="utf-8")
+SWIFT_SRC = (ROOT / "app" / "main.swift").read_text(encoding="utf-8")
+PALETTE = re.findall(r"#[0-9A-Fa-f]{6}", re.search(r"const PALETTE = \[(.*?)\];", HTML_SRC, re.S).group(1))
+GOLD_OK = ".flag, .badge, .chip.added, #changeCount, .op.edit .sign"   # gold may only mean "changed"
+
+# JS helpers, run in the page: colours are composited over their real background, WCAG 2.x contrast.
+JS_COLOR = r"""
+const parse = s => { let m = s && s.match(/rgba?\(([^)]+)\)/);
+  if (m) { const p = m[1].split(/[\s,\/]+/).filter(Boolean).map(Number); return [p[0], p[1], p[2], p.length > 3 ? p[3] : 1]; }
+  m = s && s.match(/color\(srgb ([^)]+)\)/);
+  if (m) { const p = m[1].split(/[\s\/]+/).filter(Boolean).map(Number); return [p[0] * 255, p[1] * 255, p[2] * 255, p.length > 3 ? p[3] : 1]; }
+  return null; };
+const over = (top, under) => [0, 1, 2].map(i => top[i] * top[3] + under[i] * (1 - top[3])).concat(1);
+const bgOf = el => { const layers = [];
+  for (let e = el; e; e = e.parentElement) { const c = parse(getComputedStyle(e).backgroundColor);
+    if (c && c[3] > 0) { layers.push(c); if (c[3] >= 1) break; } }
+  let base = [255, 255, 255, 1]; if (layers.length && layers[layers.length - 1][3] >= 1) base = layers.pop();
+  for (let i = layers.length - 1; i >= 0; i--) base = over(layers[i], base);
+  return base; };
+const lum = c => { const v = c.slice(0, 3).map(x => { x /= 255; return x <= 0.04045 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4; });
+  return 0.2126 * v[0] + 0.7152 * v[1] + 0.0722 * v[2]; };
+const ratio = (a, b) => { const [x, y] = [lum(a), lum(b)].sort((p, q) => q - p); return (x + 0.05) / (y + 0.05); };
+const probe = document.createElement("span"); document.body.append(probe);
+const tok = v => { probe.style.color = v; probe.style.backgroundColor = ""; return parse(getComputedStyle(probe).color); };
+"""
+
+
+def contrast_report(pg) -> list[str]:
+    """Token pairs, real text elements and all 14 list colours as chips; returns the pairs under 4.5:1."""
+    return pg.evaluate("palette => {" + JS_COLOR + r"""
+      const bad = [];
+      const need = (name, fg, bg) => { const r = ratio(over(fg, bg), bg); if (r < 4.5) bad.push(`${name} ${r.toFixed(2)}`); };
+      const T = n => tok(`var(--${n})`);
+      for (const fg of ["ink", "ink-2", "ink-3", "gold", "add", "remove", "accent"])
+        for (const bg of ["panel", "paper", "sunk"]) need(`--${fg} on --${bg}`, T(fg), T(bg));
+      for (const fg of ["ink", "ink-2", "add", "remove", "accent"]) need(`--${fg} on --sel`, T(fg), T("sel"));
+      need("--gold on --gold-soft", T("gold"), T("gold-soft"));
+      need("--on-inverse on --inverse", T("on-inverse"), T("inverse"));
+      need("--accent-on-inverse on --inverse", T("accent-on-inverse"), T("inverse"));
+      // real elements, as rendered
+      const sels = ["#login", "#synced", "#saveState", ".side .n", ".side-head h2", "#btnNewList", ".vbtn", ".lname",
+        "#viewTitle", "#viewDesc", "#countLabel", "#rows .row .owner", "#rows .row .desc", "#rows .row .meta .stars",
+        "#rows .row .meta .lang", "#rows .row .meta .upd", "#rows .row.sel .meta .upd", "#rows .row.sel .desc",
+        "#rows .row .chip .cn", "#rows .row .tag", "#btnBackups", "#btnRefresh", "#btnChat", "#uiLang",
+        "#chatContext", ".chat-row .keys", "#chatLog .chat-empty", "#toastMsg", "#toastUndo", "#listhead.has-sel #countLabel"];
+      for (const s of sels) { const el = document.querySelector(s);
+        if (!el || !el.getClientRects().length || !el.textContent.trim() || el.disabled) continue;
+        const bg = bgOf(el); need(s, parse(getComputedStyle(el).color), bg); }
+      // every list colour as a chip, on the main panel
+      const host = document.querySelector("#rows") || document.body;
+      for (const c of palette) { const chip = document.createElement("span"); chip.className = "chip"; chip.style.setProperty("--c", c);
+        chip.textContent = "x"; host.prepend(chip); const bg = bgOf(chip); need("chip " + c, parse(getComputedStyle(chip).color), bg); chip.remove(); }
+      probe.remove();
+      return bad; }""", PALETTE)
+
+
+def gold_hits(pg) -> list[str]:
+    """Rendered elements (and ::before/::after) that paint gold or gold-soft and are not change markers."""
+    return pg.evaluate("ok => {" + JS_COLOR + r"""
+      const key = c => c ? c.slice(0, 3).map(Math.round).join(",") : "";
+      const golds = [key(tok("var(--gold)")), key(tok("var(--gold-soft)"))]; probe.remove();
+      const out = [];
+      for (const el of document.querySelectorAll("body *")) {
+        if (!el.getClientRects().length) continue;
+        for (const ps of [null, "::before", "::after"]) {
+          const cs = getComputedStyle(el, ps);
+          if (ps && (cs.content === "none" || cs.content === "normal")) continue;
+          if (cs.visibility === "hidden" || cs.opacity === "0") continue;
+          const vals = [cs.backgroundColor, cs.boxShadow];
+          if (el.textContent.trim() && !ps) vals.push(cs.color);
+          if (el instanceof SVGElement) vals.push(cs.fill, cs.stroke);
+          if (cs.borderTopStyle !== "none" && parseFloat(cs.borderTopWidth) > 0) vals.push(cs.borderTopColor);
+          if (cs.outlineStyle !== "none" && parseFloat(cs.outlineWidth) > 0) vals.push(cs.outlineColor);
+          const hit = vals.some(v => { const all = (v || "").match(/rgba?\([^)]+\)|color\(srgb [^)]+\)/g) || [];
+            return all.some(x => { const c = parse(x); return c && c[3] > 0 && golds.includes(key(c)); }); });
+          if (!hit) continue;
+          const allowed = el.closest(ok) || (ps === "::before" && el.matches(".row.changed"));
+          if (!allowed) out.push((el.id ? "#" + el.id : el.tagName.toLowerCase() + "." + String(el.className.baseVal ?? el.className).split(" ").join(".")) + (ps || ""));
+        }
+      }
+      return [...new Set(out)]; }""", GOLD_OK)
+
+
+def layout(pg) -> dict:
+    """Heights of the chrome (top bar + sticky header) and how many rows are fully visible in #main."""
+    return pg.evaluate("""() => { const r = s => document.querySelector(s).getBoundingClientRect();
+      const top = r(".top"), sticky = r(".sticky"), main = r("#main");
+      const full = [...document.querySelectorAll("#rows .row")].filter(x => { const b = x.getBoundingClientRect();
+        return b.top >= sticky.bottom - 0.5 && b.bottom <= main.bottom + 0.5; }).length;
+      const rowH = document.querySelector("#rows .row") ? r("#rows .row").height : 0;
+      return { top: top.height, sticky: sticky.height, chrome: top.height + sticky.height, full, rowH }; }""")
+
+
+def overflow(pg) -> list[str]:
+    return pg.evaluate("""() => { const out = [], W = window.innerWidth;
+      if (document.documentElement.scrollWidth > W) out.push("page " + document.documentElement.scrollWidth);
+      for (const s of [".top", "#main", ".sticky", ".toolbar", "#listhead", ".side"]) { const el = document.querySelector(s);
+        if (el && el.scrollWidth > el.clientWidth + 1) out.push(s + " " + el.scrollWidth + ">" + el.clientWidth); }
+      [...document.querySelectorAll("#rows .row")].slice(0, 40).forEach((el, i) => {
+        if (el.scrollWidth > el.clientWidth + 1) out.push("row" + i); });
+      for (const el of document.querySelectorAll(".top button, .top select")) { const b = el.getBoundingClientRect();
+        if (b.width && (b.right > W + 0.5 || b.left < -0.5)) out.push("offscreen " + (el.id || el.className)); }
+      return out; }""")
+
+
+def clean(pg) -> None:
+    """Back to no changes, no toast, no selection, mouse out of the way."""
+    pg.keyboard.press("Escape")
+    if pg.locator("#btnDiscard").is_enabled():
+        pg.click("#btnDiscard")
+    pg.locator("#toast").evaluate("el => el.hidden = true")
+    pg.mouse.move(1, 1)
+
+
+# -- static checks: fonts, sources, palette, Swift token sync, string table
+check("V2 no Avenir in the page or the app", "Avenir" not in HTML_SRC and "Avenir" not in SWIFT_SRC)
+check("V2 no @font-face and no external stylesheet or script", "@font-face" not in HTML_SRC
+      and not re.search(r"<(script|link)[^>]+(src|href)=[\"']?https?:", HTML_SRC)
+      and not [u for u in re.findall(r"https?://[^\s\"'`)]+", HTML_SRC) if not u.startswith("http://www.w3.org/")],
+      str([u for u in re.findall(r"https?://[^\s\"'`)]+", HTML_SRC) if not u.startswith("http://www.w3.org/")][:5]))
+
+
+def _hue(c: str) -> float:
+    r, g_, b = (int(c[i:i + 2], 16) / 255 for i in (1, 3, 5))
+    return colorsys.rgb_to_hls(r, g_, b)[0] * 360
+
+
+check("V6 PALETTE keeps 14 colours", len(PALETTE) == 14, str(PALETTE))
+check("V6 no list colour in the gold hue band (20-60 deg)", not [c for c in PALETTE if 20 <= _hue(c) <= 60],
+      str([(c, round(_hue(c))) for c in PALETTE]))
+check("D3 palette idx 1 and 8 replaced in place", PALETTE[1].upper() == "#C23B55" and PALETTE[8].upper() == "#4B9B3A", str(PALETTE))
+
+
+def _tokens(css: str) -> tuple[dict[str, str], dict[str, str]]:
+    """The light :root block and the dark @media :root block of a stylesheet, as {--name: value}."""
+    light = re.search(r":root\s*\{(.*?)\}", css, re.S).group(1)
+    dark = re.search(r"prefers-color-scheme:\s*dark\)\s*\{\s*:root[^{]*\{(.*?)\}", css, re.S).group(1)
+    pick = lambda block: {k: v.strip().upper() for k, v in re.findall(r"(--[\w-]+)\s*:\s*([^;]+);", block)}
+    return pick(light), pick(dark)
+
+
+SHARED = ["--paper", "--panel", "--sunk", "--ink", "--ink-2", "--ink-3", "--accent"]
+html_l, html_d = _tokens(HTML_SRC)
+show_page = re.search(r"func showPage.*?\"\"\"(.*?)\"\"\"", SWIFT_SRC, re.S)
+sw_l, sw_d = _tokens(show_page.group(1)) if show_page else ({}, {})
+check("V10 showPage shares the page's light and dark tokens",
+      all(k in sw_l and sw_l[k] == html_l.get(k) and sw_d.get(k) == html_d.get(k) for k in SHARED),
+      str({k: (sw_l.get(k), html_l.get(k), sw_d.get(k), html_d.get(k)) for k in SHARED}))
+check("V10 showPage uses the system font and a monochrome star", "-apple-system" in show_page.group(1)
+      and "--gold" not in show_page.group(1) if show_page else False)
+check("D6 transparent unified titlebar and matching window colours", all(x in SWIFT_SRC for x in (
+      "titlebarAppearsTransparent = true", "titleVisibility = .hidden", "titlebarSeparatorStyle = .none",
+      "underPageBackgroundColor", "0x151A23", "0xFFFFFF")))
+STR_SRC = re.search(r"const STR = (\{.*?\n\});\n", HTML_SRC, re.S).group(1)
+USED_KEYS = set(re.findall(r'data-i18n(?:-\w+)?="(\w+)"', HTML_SRC)) | set(re.findall(r'\bt\("(\w+)"', HTML_SRC))
+
 with sync_playwright() as p:
     browser = p.chromium.launch()
     ctx = browser.new_context(viewport={"width": 1440, "height": 900}, locale="zh-CN")
     page = ctx.new_page()
     page.on("pageerror", lambda e: errors.append(f"pageerror: {e}"))
     page.on("console", lambda m: m.type == "error" and errors.append(f"console: {m.text}"))
+    page.on("console", lambda m: m.type == "warning" and "missing string" in m.text and errors.append(f"warn: {m.text}"))
     page.goto(URL)
     expect(page.locator("#app")).to_be_visible(timeout=15000)
     rows = page.locator("#rows .row")
@@ -515,6 +677,7 @@ with sync_playwright() as p:
     ep = en_ctx.new_page()
     ep.on("pageerror", lambda e: errors.append(f"en pageerror: {e}"))
     ep.on("console", lambda m: m.type == "error" and errors.append(f"en console: {m.text}"))
+    ep.on("console", lambda m: m.type == "warning" and "missing string" in m.text and errors.append(f"en warn: {m.text}"))
     ep.goto(URL)
     expect(ep.locator("#app")).to_be_visible(timeout=15000)
     check("an English browser gets the English page", ep.locator("#uiLang").input_value() == "en"
@@ -597,6 +760,156 @@ with sync_playwright() as p:
     np_.screenshot(path=str(OUT / "10-narrow.png"))
     sw = np_.evaluate("document.documentElement.scrollWidth")
     check("no horizontal scroll at 390px", sw <= 390, str(sw))
+
+    # ---------------------------------------------------------------- PR #2: type, colour, layout, a11y
+    bad_str = browser.new_page().evaluate("""([src, used]) => {
+        const q = n => n, en = (n, a) => a, enRepos = n => n;
+        const S = (new Function("q", "en", "enRepos", "return " + src))(q, en, enRepos);
+        const bad = Object.entries(S).filter(([k, v]) => !(Array.isArray(v) && v.length === 2 && typeof v[0] === typeof v[1])).map(([k]) => k);
+        return bad.concat(used.filter(k => !(k in S)).map(k => "unknown key " + k)); }""", [STR_SRC, sorted(USED_KEYS)])
+    check("V12 every STR entry is [zh, en] and every used key exists", not bad_str, str(bad_str[:10]))
+
+    for scheme in ("light", "dark"):
+        vc = browser.new_context(viewport={"width": 1440, "height": 900}, locale="zh-CN", color_scheme=scheme)
+        vp = vc.new_page()
+        vp.on("pageerror", lambda e: errors.append(f"{scheme} pageerror: {e}"))
+        vp.on("console", lambda m: m.type in ("error", "warning") and ("missing string" in m.text or m.type == "error")
+              and errors.append(f"{scheme} console: {m.text}"))
+        vp.goto(URL)
+        expect(vp.locator("#app")).to_be_visible(timeout=15000)
+        clean(vp)
+        if scheme == "light":
+            ff = vp.evaluate("getComputedStyle(document.body).fontFamily")
+            check("V2 body font starts with -apple-system", ff.replace('"', "").startswith("-apple-system"), ff)
+            check("V2 tabular numbers everywhere", vp.evaluate("getComputedStyle(document.body).fontVariantNumeric") == "tabular-nums")
+            lay = layout(vp)
+            check("V7 1440x900 chrome (top bar + sticky header) <= 200px", lay["chrome"] <= 200, str(lay))
+            check("V8 1440x900 at least 11 full rows visible", lay["full"] >= 11, str(lay))
+            print(f"      measured 1440x900: {lay}", flush=True)
+            check("D7 #changeCount at 0 shows '0' in a neutral style", vp.locator("#changeCount").inner_text() == "0"
+                  and vp.locator("#changeCount").get_attribute("data-zero") is not None)
+            # V11: icon buttons keep their names
+            u, r_ = vp.locator("#btnUndo"), vp.locator("#btnRedo")
+            check("V11 undo/redo are icon buttons with labels", u.locator("svg").count() == 1 and r_.locator("svg").count() == 1
+                  and u.inner_text().strip() == "" and u.get_attribute("aria-label") == "撤销"
+                  and r_.get_attribute("aria-label") == "重做" and u.get_attribute("title") == "撤销 (⌘Z)")
+            # V13: keyboard focus reaches the controls and shows a 2px ring
+            vp.evaluate("document.activeElement && document.activeElement.blur()")
+            seen, no_ring = [], []
+            for _ in range(80):
+                vp.keyboard.press("Tab")
+                f = vp.evaluate("""() => { const a = document.activeElement; if (!a || a === document.body) return null;
+                    const cs = getComputedStyle(a);
+                    const tags = { "#btnBackups": 0, "#btnRefresh": 0, "#btnChat": 0, "#uiLang": 0, ".vbtn": 0, ".lbtn": 0,
+                      "#btnNewList": 0, "#q": 0, "#lang": 0, "#sort": 0, "#changedOnly": 0, "#selAll": 0,
+                      ".row input[type=checkbox]": 0, ".chip .x": 0, ".chip-add": 0 };
+                    const hit = Object.keys(tags).find(s => a.matches(s)) || a.tagName;
+                    return [hit, cs.outlineStyle !== "none" && parseFloat(cs.outlineWidth) >= 2]; }""")
+                if not f:
+                    continue
+                seen.append(f[0])
+                if not f[1]:
+                    no_ring.append(f[0])
+                if f[0] == ".chip-add":
+                    break
+            want = ["#btnBackups", "#btnRefresh", "#btnChat", "#uiLang", ".vbtn", ".lbtn", "#btnNewList", "#q", "#lang",
+                    "#sort", "#changedOnly", "#selAll", ".row input[type=checkbox]", ".chip .x", ".chip-add"]
+            check("V13 Tab reaches top bar, sidebar, search, filters, row checkbox, chip x and +",
+                  all(w in seen for w in want), str([w for w in want if w not in seen]) + " seen " + str(seen[:50]))
+            check("V13 every keyboard focus shows a 2px outline", not no_ring, str(no_ring[:10]))
+            vp.keyboard.press("Escape")
+            chat_btn = vp.locator("#btnChat")
+            pressed0 = chat_btn.get_attribute("aria-pressed")
+            chat_btn.click()
+            pressed1 = chat_btn.get_attribute("aria-pressed")
+            vp.click("#chatClose")
+            check("V13 #btnChat has aria-pressed in sync with the drawer", pressed0 == "false" and pressed1 == "true"
+                  and chat_btn.get_attribute("aria-pressed") == "false", f"{pressed0} {pressed1}")
+        # V3 contrast on a clean view, with a selected row, and with the drawer open
+        bad = contrast_report(vp)
+        vp.locator("#rows .row").nth(1).locator("input[type=checkbox]").check()
+        bad += contrast_report(vp)
+        vp.click("#bDeselect")
+        vp.click("#btnChat")
+        expect(vp.locator("#chatLog .chat-empty")).to_be_visible(timeout=10000)
+        bad += contrast_report(vp)
+        vp.click("#chatClose")
+        check(f"V3 {scheme}: text, tokens and 14 chip colours >= 4.5:1", not bad, str(sorted(set(bad))[:12]))
+        # V4/V5 gold only means "changed"
+        clean(vp)
+        hits = gold_hits(vp)
+        check(f"V4 {scheme}: no gold on a clean view", not hits, str(hits[:10]))
+        first = vp.locator("#rows .row").first
+        first.locator("[data-act=pick-lists]").click()
+        vp.locator("#popover .opt").first.click()
+        vp.keyboard.press("Escape")
+        vp.mouse.move(1, 1)
+        hits = gold_hits(vp)
+        cc_gold = vp.evaluate("ok => getComputedStyle(document.querySelector('#changeCount')).backgroundColor", None)
+        check(f"V5 {scheme}: after a change gold appears only on change markers", not hits
+              and vp.locator("#rows .row.changed").count() >= 1 and vp.locator("#changeCount").get_attribute("data-zero") is None,
+              str(hits[:10]) + " " + cc_gold)
+        if scheme == "light":
+            # the toast sits over the list, not over the open drawer
+            vp.click("#btnChat")
+            vp.locator("#rows .row").nth(2).locator("[data-act=pick-lists]").click()
+            vp.locator("#popover .opt").first.click()
+            vp.keyboard.press("Escape")
+            pos = vp.evaluate("""() => { const t = document.querySelector('#toast').getBoundingClientRect(),
+                m = document.querySelector('#main').getBoundingClientRect(), c = document.querySelector('#chat').getBoundingClientRect();
+                return [t.left + t.width / 2, m.left + m.width / 2, t.right, c.left]; }""")
+            check("toast is centred over the list while the drawer is open", abs(pos[0] - pos[1]) <= 2 and pos[2] <= pos[3], str(pos))
+            vp.click("#chatClose")
+        clean(vp)
+        vp.screenshot(path=str(OUT / f"20-pr2-{scheme}.png"))
+        vc.close()
+
+    # V7 small window, V9 breakpoints
+    for w, hgt in ((980, 800), (760, 520)):
+        sc = browser.new_context(viewport={"width": w, "height": hgt}, locale="zh-CN")
+        sp = sc.new_page(); sp.goto(URL); expect(sp.locator("#app")).to_be_visible(timeout=15000)
+        clean(sp)
+        ov = overflow(sp)
+        check(f"V9 {w}px: no horizontal overflow in the page, top bar or rows", not ov, str(ov[:10]))
+        if w == 760:
+            lay = layout(sp)
+            check("V7 760x520 chrome <= 170px (no banner)", lay["chrome"] <= 170, str(lay))
+            print(f"      measured 760x520: {lay}", flush=True)
+        sp.screenshot(path=str(OUT / f"21-pr2-{w}.png"))
+        sc.close()
+    # English chrome at 760 (longer labels) must not overflow either
+    ec = browser.new_context(viewport={"width": 760, "height": 520}, locale="en-US")
+    ecp = ec.new_page(); ecp.goto(URL); expect(ecp.locator("#app")).to_be_visible(timeout=15000)
+    clean(ecp)
+    check("V9 760px English: no horizontal overflow", not overflow(ecp), str(overflow(ecp)[:10]))
+    check("V11 English icon buttons are labelled", ecp.locator("#btnUndo").get_attribute("aria-label") == "Undo"
+          and ecp.locator("#btnRedo").get_attribute("aria-label") == "Redo")
+    ec.close()
+
+    # V14 reduced motion: no transition or animation anywhere
+    rc = browser.new_context(viewport={"width": 1440, "height": 900}, reduced_motion="reduce")
+    rp = rc.new_page(); rp.goto(URL); expect(rp.locator("#app")).to_be_visible(timeout=15000)
+    rp.click("#btnChat")
+    moving = rp.evaluate("""() => { const out = [], zero = v => v.split(",").every(x => x.trim() === "auto" || parseFloat(x) === 0);
+        for (const el of document.querySelectorAll("*")) for (const ps of [null, "::before", "::after"]) {
+          const cs = getComputedStyle(el, ps);
+          if (!zero(cs.transitionDuration) || (cs.animationName !== "none" && !zero(cs.animationDuration)))
+            out.push((el.id || el.className || el.tagName) + (ps || "")); }
+        return [...new Set(out)]; }""")
+    check("V14 prefers-reduced-motion: zero transitions and animations", not moving, str(moving[:10]))
+    rc.close()
+
+    # in the macOS app (a message handler named starshelf exists) the page marks itself
+    ac = browser.new_context(viewport={"width": 1440, "height": 900})
+    ac.add_init_script("window.webkit = { messageHandlers: { starshelf: { postMessage: m => (window.__posted = window.__posted || []).push(m) } } };")
+    apg = ac.new_page(); apg.goto(URL); expect(apg.locator("#app")).to_be_visible(timeout=15000)
+    check("in the app the page has class in-app", apg.evaluate("document.documentElement.classList.contains('in-app')")
+          and apg.evaluate("(window.__posted || []).some(m => m.lang)"))
+    ac.close()
+    plain = browser.new_context().new_page(); plain.goto(URL); expect(plain.locator("#app")).to_be_visible(timeout=15000)
+    check("in a browser the page has no in-app class", not plain.evaluate("document.documentElement.classList.contains('in-app')"))
+    plain.context.close()
+    check("no JS errors or missing strings (PR #2 checks)", not errors, "\n".join(errors[:10]))
     browser.close()
 
 server.shutdown()

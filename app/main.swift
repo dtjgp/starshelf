@@ -58,11 +58,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         webView.navigationDelegate = self
         webView.uiDelegate = self
         webView.allowsMagnification = true
+        webView.underPageBackgroundColor = Self.panelColor  // no white flash before the first paint in dark mode
 
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1320, height: 860),
                           styleMask: [.titled, .closable, .miniaturizable, .resizable],
                           backing: .buffered, defer: false)
         window.title = "Starshelf"
+        // One surface: the transparent title bar takes the page's panel colour, so it and the page's
+        // top bar read as a single band. Dragging, the traffic lights and double-click stay native.
+        window.titlebarAppearsTransparent = true
+        window.titleVisibility = .hidden
+        window.titlebarSeparatorStyle = .none
+        window.backgroundColor = Self.panelColor
         window.minSize = NSSize(width: 760, height: 520)
         window.contentView = webView
         window.delegate = self
@@ -75,6 +82,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         showPage(title: L("正在启动 Starshelf", "Starting Starshelf"),
                  body: L("正在从 GitHub 读取你的 star 和列表…", "Reading your stars and lists from GitHub…"), spinning: true)
         startServer()
+    }
+
+    /// The page's `--panel` colour: #FFFFFF in light mode, #151A23 in dark mode.
+    private static let panelColor = NSColor(name: "StarshelfPanel") { appearance in
+        let dark = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+        return hex(dark ? 0x151A23 : 0xFFFFFF)
+    }
+
+    private static func hex(_ v: Int) -> NSColor {
+        NSColor(srgbRed: CGFloat((v >> 16) & 0xFF) / 255, green: CGFloat((v >> 8) & 0xFF) / 255,
+                 blue: CGFloat(v & 0xFF) / 255, alpha: 1)
     }
 
     // MARK: - Backend
@@ -264,18 +282,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     private func showPage(title: String, body: String, spinning: Bool = false, detail: String? = nil) {
         let pre = detail.map { "<pre>\(esc($0))</pre>" } ?? ""
         let html = """
-        <!doctype html><html lang="\(lang == "zh" ? "zh-CN" : "en")"><head><meta charset="utf-8"><style>
-        :root{--paper:#EDF0F4;--ink:#1B2333;--ink2:#566175;--gold:#B47E0E;--sunk:#F5F7FA;color-scheme:light dark}
-        @media (prefers-color-scheme:dark){:root{--paper:#111722;--ink:#E4E8F0;--ink2:#A3ADBF;--gold:#E2B048;--sunk:#171F2D}}
+        <!doctype html><html lang="\(lang == "zh" ? "zh-CN" : "en")"><head><meta charset="utf-8">
+        <meta name="color-scheme" content="light dark"><style>
+        :root{--paper:#F3F4F6;--panel:#FFFFFF;--sunk:#F6F7F9;--ink:#161B26;--ink-2:#4D5668;--ink-3:#687083;--accent:#2B59D1;
+              --font-sans:-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC","Hiragino Sans GB",system-ui,sans-serif;
+              --font-mono:ui-monospace,"SF Mono",SFMono-Regular,Menlo,monospace;color-scheme:light dark}
+        @media (prefers-color-scheme:dark){:root{--paper:#0E1219;--panel:#151A23;--sunk:#1B212B;--ink:#E7EAF0;--ink-2:#AAB2C1;
+              --ink-3:#8A93A5;--accent:#82A5FF;}}
         html,body{height:100%;margin:0}
-        body{display:grid;place-items:center;background:var(--paper);color:var(--ink);
-             font:14px/1.5 "Avenir Next","PingFang SC",system-ui,sans-serif;-webkit-font-smoothing:antialiased}
+        body{display:grid;place-items:center;background:var(--panel);color:var(--ink);
+             font:13px/1.5 var(--font-sans);-webkit-font-smoothing:antialiased}
         main{max-width:640px;padding:32px;text-align:center}
-        svg{width:40px;height:40px} path{fill:var(--gold)}
+        svg{width:40px;height:40px} path{fill:var(--ink-3)}
         .spin{animation:t 2.4s linear infinite} @keyframes t{to{transform:rotate(360deg)}}
-        h1{font-size:19px;font-weight:600;margin:14px 0 6px} p{color:var(--ink2);margin:0}
+        h1{font-size:20px;line-height:26px;font-weight:600;margin:14px 0 6px} p{color:var(--ink-2);margin:0}
         pre{text-align:left;white-space:pre-wrap;background:var(--sunk);border-radius:8px;padding:12px 14px;
-            font-size:12.5px;max-height:50vh;overflow:auto;margin-top:16px}
+            font:12px/1.45 var(--font-mono);max-height:50vh;overflow:auto;margin-top:16px}
         @media (prefers-reduced-motion:reduce){.spin{animation:none}}
         </style></head><body><main>
         <svg class="\(spinning ? "spin" : "")" viewBox="0 0 24 24"><path d="M12 2.6l2.83 6.08 6.67.72-4.98 4.5 1.4 6.56L12 17.1l-5.92 3.36 1.4-6.56-4.98-4.5 6.67-.72z"/></svg>
