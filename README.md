@@ -25,8 +25,8 @@ repositories at once — in a local web page, a small macOS app, or from the com
   removed as the very last step. A later restore stars them again (with a new star date).
 - **Optional AI assistant.** Chat with an AI in a side panel ("move the quant repos to Finance",
   "split FunProjects into three lists") — each answer edits the draft as one undoable step. AI only
-  ever changes the draft. It runs through your
-  local **Claude Code** or **Codex** CLI and uses that tool's own subscription — no API key, no extra bill.
+  ever changes the draft. It runs through your local **Claude Code**, **Codex** or **Antigravity**
+  CLI and uses that tool's own subscription — no API key, no extra bill.
 - **English or Chinese.** One switch in the top-right corner changes the whole interface — see
   [Language](#language).
 
@@ -38,7 +38,8 @@ repositories at once — in a local web page, a small macOS app, or from the com
 - A GitHub token with the `user` scope. Easiest: the [GitHub CLI](https://cli.github.com/), logged in
   (`gh auth login`), then `gh auth refresh -h github.com -s user`. Or set `GH_TOKEN`.
 - `pip install pyyaml` — only for the command-line `layout.yaml` workflow.
-- Optional, for the AI features: the `claude` (Claude Code) or `codex` CLI, logged in with your subscription.
+- Optional, for the AI features: the `claude` (Claude Code), `codex` (Codex) or `agy` (Antigravity)
+  CLI, logged in with your subscription.
 
 ## Quick start
 
@@ -57,7 +58,9 @@ choose another folder.
 cd app && ./build_app.sh --install    # needs Xcode Command Line Tools; installs "Starshelf.app"
 ```
 
-The app is a small window around the same local page. It keeps its data in
+The app is a small window around the same local page, with native macOS menus and keyboard
+shortcuts (`⌘F` search, `⌘N` new list, `⌘1`–`⌘3` views, `⌘I` AI assistant, `⌘↩` preview changes,
+`⌘R` refresh from GitHub, `⌘Z`/`⇧⌘Z` undo/redo, `⌘/` shortcut cheat sheet). It keeps its data in
 `~/Library/Application Support/Starshelf`; to use another folder:
 
 ```bash
@@ -108,10 +111,12 @@ Pick the backend in the panel:
 |---|---|---|
 | Claude Code (default) | `claude -p`, your Claude Code login | Runs with no tools, no MCP servers and no user settings. |
 | Codex | `codex exec`, your Codex/ChatGPT login | Read-only sandbox in an empty folder, but its tools cannot be fully switched off; the page shows a warning. |
+| Antigravity | `agy` (`stream-json`), your Antigravity login | Empty folder, terminal sandbox and session settings denying tools/MCP, but Starshelf cannot confirm all tools/MCP are disabled; the page shows a warning. |
 
-Models can be changed with `STAR_LISTS_CLAUDE_MODEL` and `STAR_LISTS_CODEX_MODEL`. Each run counts
-against that tool's subscription usage limits; Starshelf removes API-key variables from the CLI's
-environment so the subscription login is used.
+Models can be changed with `STAR_LISTS_CLAUDE_MODEL`, `STAR_LISTS_CODEX_MODEL` and
+`STAR_LISTS_AGY_MODEL` (default `gemini-4-neon-high`). Each run counts against that tool's
+subscription usage limits; Starshelf removes API-key variables from the CLI's environment so the
+subscription login is used.
 
 ## Language
 
@@ -139,7 +144,7 @@ keeps your draft, selection and open panel.
   Origin headers are checked. Your GitHub token stays in the local Python process.
 - Data leaves your computer only to GitHub — and, if you use the AI assistant, the repositories'
   names, languages and descriptions plus your list names go to the AI service you chose
-  (Anthropic or OpenAI). The GitHub token is never sent to an AI service.
+  (Anthropic, OpenAI or Google). The GitHub token is never sent to an AI service.
 
 ## Tests
 
