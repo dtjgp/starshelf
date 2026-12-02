@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import contextlib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import io
 import json
 import re
@@ -526,11 +526,24 @@ class LegacyRepoInfo:
     url: str = ""
 
 
-def legacy_from_json(data: dict[str, Any]) -> tuple[dict[str, sl.ListInfo], dict[str, LegacyRepoInfo]]:
-    """The released State.from_json: format check, then ListInfo(**d) / RepoInfo(**d) per record."""
-    if data.get("format") != sl.SNAPSHOT_FORMAT:
+@dataclass
+class LegacyListInfo:
+    """ListInfo exactly as released before topics existed (origin/main at 7de411e)."""
+    id: str
+    name: str
+    description: str = ""
+    private: bool = False
+    items: list[str] = field(default_factory=list)
+
+
+LEGACY_SNAPSHOT_FORMAT = 1  # the format the released reader accepts; frozen, not sl.SNAPSHOT_FORMAT
+
+
+def legacy_from_json(data: dict[str, Any]) -> tuple[dict[str, LegacyListInfo], dict[str, LegacyRepoInfo]]:
+    """The released State.from_json, frozen: format check, then ListInfo(**d) / RepoInfo(**d) per record."""
+    if data.get("format") != LEGACY_SNAPSHOT_FORMAT:
         raise sl.StarListsError(f"Unsupported snapshot format: {data.get('format')!r}")
-    return ({d["id"]: sl.ListInfo(**d) for d in data["lists"]},
+    return ({d["id"]: LegacyListInfo(**d) for d in data["lists"]},
             {d["id"]: LegacyRepoInfo(**d) for d in data["repos"]})
 
 
@@ -639,8 +652,8 @@ before = sl.build_plan(layout, sl.fetch_state(g), snap_state)
 g.repos[g.rid("alice/repo1")]["repositoryTopics"] = topic_nodes("new-topic")
 g.repos[g.rid("alice/repo2")]["repositoryTopics"] = topic_nodes("added")
 after = sl.build_plan(layout, sl.fetch_state(g), snap_state)
-check("topics: topic-only drift keeps a non-empty plan and its fingerprint", before.n_ops > 0
-      and ui.plan_fingerprint(before) == ui.plan_fingerprint(after), f"{before.n_ops} ops")
+check("topics: topic-only drift keeps a non-empty plan (all fields) and its fingerprint", before.n_ops > 0
+      and before == after and ui.plan_fingerprint(before) == ui.plan_fingerprint(after), f"{before.n_ops} ops")
 code, out = run(g, "apply", "--dir", str(d), *COMMON)
 live = sl.fetch_state(g)
 check("topics: apply leaves live topics alone", code == 0 and live.repos[g.rid("alice/repo1")].topics == ["new-topic"], out)
@@ -648,6 +661,24 @@ code, out = run(g, "restore", str(d / "snapshot.json"), "--dir", str(d), *COMMON
 live = sl.fetch_state(g)
 check("topics: restore does not write snapshot topics back", code == 0 and g.view() == INITIAL_VIEW
       and live.repos[g.rid("alice/repo1")].topics == ["new-topic"] and live.repos[g.rid("alice/repo2")].topics == ["added"], out)
+base = json.loads((d / "snapshot.json").read_text(encoding="utf-8"))
+odd_values = ("python", None, 5, {"a": 1}, ["Rust", 5, ""])
+bad_map = json.loads(json.dumps(base))
+bad_map["repo_topics"] = {r["id"]: v for r, v in zip(bad_map["repos"], odd_values)}
+bad_records = json.loads(json.dumps(base))
+bad_records["repo_topics"] = ["not", "a", "map"]
+for r, v in zip(bad_records["repos"], odd_values):
+    r["topics"] = v
+for label, doc in (("malformed topic map", bad_map), ("malformed per-repo topics", bad_records)):
+    bad_path = d / f"bad-{len(label)}.json"
+    bad_path.write_text(json.dumps(doc), encoding="utf-8")
+    code_a, out_a = run(g, "apply", "--dir", str(d), *COMMON)
+    changed = g.view() != INITIAL_VIEW
+    code, out = run(g, "restore", str(bad_path), "--dir", str(d), *COMMON)
+    live = sl.fetch_state(g)
+    check(f"topics: CLI restore from a snapshot with {label} works and keeps live topics",
+          code_a == 0 and changed and code == 0 and g.view() == INITIAL_VIEW
+          and live.repos[g.rid("alice/repo1")].topics == ["new-topic"], out_a + out)
 
 # RepoInfo construction stays compatible
 a = sl.RepoInfo("R1", "a/b", True, "d", "Py", 5, False, "p", "s", "u")
