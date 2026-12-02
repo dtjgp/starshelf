@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable, Optional, Union
@@ -64,6 +65,7 @@ class FakeSuggester:
         self.available = True
         self.calls: list[ai.Prompt] = []
         self.error: Optional[Exception] = None
+        self.cancelled = 0
 
     def status(self) -> dict[str, Any]:
         tr = ai.sl.tr  # like the real backends: messages in the language of the request
@@ -75,9 +77,14 @@ class FakeSuggester:
         return {**base, "available": False, "reason": tr(f"{self.label} 还没有登录。", f"{self.label} is not signed in."),
                 "setup": tr("在终端运行：\nclaude\n然后按提示登录。", "Run this in a terminal:\nclaude\nand sign in.").split("\n")}
 
-    def complete(self, prompt: ai.Prompt) -> tuple[dict[str, Any], dict[str, Any]]:
+    def complete(self, prompt: ai.Prompt, cancel_event: Optional[threading.Event] = None
+                 ) -> tuple[dict[str, Any], dict[str, Any]]:
         self.calls.append(prompt)
-        time.sleep(self.delay)
+        if cancel_event is None:
+            time.sleep(self.delay)
+        elif cancel_event.wait(self.delay):   # like the real backends: a stop ends the turn at once
+            self.cancelled += 1
+            raise ai.AICancelled("stopped")
         if self.error:
             raise self.error
         answer = self.answer or chat_answer

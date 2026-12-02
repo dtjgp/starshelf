@@ -29,12 +29,15 @@ to Anthropic (Claude), OpenAI (Codex) or Google (Antigravity). The GitHub token 
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -52,6 +55,14 @@ class AIError(sl.StarListsError):
 
 
 # --------------------------------------------------------------------------- draft lists from the page
+class AICancelled(AIError):
+    """The person stopped the AI turn; nothing it produced is used."""
+
+
+def _cancelled() -> AICancelled:
+    return AICancelled(sl.tr("已停止这一轮 AI 对话。", "This AI turn was stopped."))
+
+
 @dataclass
 class DraftList:
     key: str
@@ -333,10 +344,29 @@ def interpret_chat(req: ChatRequest, prompt: Prompt, data: Any) -> dict[str, Any
     return {"reply": reply, "operations": ops, "warnings": warnings}
 
 
-def chat(req: ChatRequest, baseline: sl.State, suggester: "Suggester") -> dict[str, Any]:
-    """One chat turn: prompt -> AI -> validated operations for the draft."""
+def _takes_cancel(fn: Any) -> bool:
+    """True if a backend's complete() accepts cancel_event (older one-argument backends still work)."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return "cancel_event" in params or any(p.kind == p.VAR_KEYWORD for p in params.values())
+
+
+def chat(req: ChatRequest, baseline: sl.State, suggester: "Suggester",
+         cancel_event: Optional[threading.Event] = None) -> dict[str, Any]:
+    """One chat turn: prompt -> AI -> validated operations for the draft.
+
+    Raises AICancelled if cancel_event is set before the answer is used, also when it arrives late."""
     prompt = build_chat_prompt(req, baseline.repos)
-    data, usage = suggester.complete(prompt)
+    if cancel_event is not None and cancel_event.is_set():
+        raise _cancelled()
+    if cancel_event is not None and _takes_cancel(suggester.complete):
+        data, usage = suggester.complete(prompt, cancel_event=cancel_event)
+    else:
+        data, usage = suggester.complete(prompt)
+    if cancel_event is not None and cancel_event.is_set():
+        raise _cancelled()
     return {**interpret_chat(req, prompt, data), "usage": usage}
 
 
@@ -351,8 +381,9 @@ class Suggester(Protocol):
         No model turn; may run a local command that asks the provider for account metadata (CLI
         backends cache the answer for a minute)."""
 
-    def complete(self, prompt: Prompt) -> tuple[dict[str, Any], dict[str, Any]]:
-        """Return (parsed JSON answer, usage info)."""
+    def complete(self, prompt: Prompt, cancel_event: Optional[threading.Event] = None
+                 ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Return (parsed JSON answer, usage info); raise AICancelled when cancel_event is set."""
 
 
 CLI_TIMEOUT = 15 * 60
@@ -401,10 +432,81 @@ def cli_env(binary: str, drop: tuple[str, ...]) -> dict[str, str]:
     return env
 
 
-def run_cli(cmd: list[str], *, stdin: str, env: dict[str, str], cwd: str, timeout: float, name: str
-            ) -> subprocess.CompletedProcess[str]:
+CANCEL_POLL = 0.1   # seconds between checks of the stop signal
+STOP_GRACE = 2.0    # seconds a stopped CLI gets to exit after SIGTERM, before SIGKILL
+
+
+def _signal_group(proc: subprocess.Popen, sig: int) -> None:
+    """Send sig to the CLI and to the processes it started (it runs in its own process group)."""
     try:
-        return subprocess.run(cmd, input=stdin, capture_output=True, text=True, env=env, cwd=cwd, timeout=timeout)
+        if hasattr(os, "killpg"):
+            os.killpg(proc.pid, sig)
+        elif sig == getattr(signal, "SIGKILL", None):
+            proc.kill()
+        else:
+            proc.terminate()
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def run_cancelable(cmd: list[str], *, stdin: str, env: dict[str, str], cwd: str, timeout: float,
+                   cancel_event: Optional[threading.Event] = None, errors: Optional[str] = None
+                   ) -> subprocess.CompletedProcess[str]:
+    """Like ``subprocess.run(cmd, input=stdin, capture_output=True, text=True, timeout=timeout)``, but it
+    also stops the CLI when cancel_event is set (raises AICancelled).
+
+    stdin, stdout and stderr are handled by ``communicate()`` in a helper thread, so a large prompt or a
+    large answer cannot block. On stop or timeout the CLI's process group gets SIGTERM, then SIGKILL after
+    STOP_GRACE seconds; the process is always waited for (no zombie) before this returns or raises.
+    Raises subprocess.TimeoutExpired on timeout and OSError if the CLI cannot start."""
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, errors=errors, env=env, cwd=cwd,
+                            start_new_session=hasattr(os, "killpg"))
+    out: dict[str, Any] = {}
+
+    def talk() -> None:
+        try:
+            out["io"] = proc.communicate(stdin)
+        except (OSError, ValueError) as exc:  # e.g. the CLI closed stdin early; the exit code tells the rest
+            out["error"] = exc
+
+    reader = threading.Thread(target=talk, daemon=True, name="star-lists-cli-io")
+    reader.start()
+    deadline = time.monotonic() + timeout
+    stop = ""
+    while reader.is_alive():
+        reader.join(CANCEL_POLL)
+        if not reader.is_alive():
+            break
+        if cancel_event is not None and cancel_event.is_set():
+            stop = "cancel"
+        elif time.monotonic() >= deadline:
+            stop = "timeout"
+        if stop:
+            _signal_group(proc, signal.SIGTERM)
+            try:
+                proc.wait(STOP_GRACE)
+            except subprocess.TimeoutExpired:
+                _signal_group(proc, getattr(signal, "SIGKILL", signal.SIGTERM))
+                proc.kill()
+                proc.wait()
+            reader.join(STOP_GRACE)   # the pipes close with the process group
+            break
+    proc.wait()
+    if stop == "cancel":
+        raise _cancelled()
+    if stop == "timeout":
+        raise subprocess.TimeoutExpired(cmd, timeout)
+    if cancel_event is not None and cancel_event.is_set():
+        raise _cancelled()   # stopped just as the CLI finished: its answer is not used
+    stdout, stderr = out.get("io") or ("", "")
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout or "", stderr or "")
+
+
+def run_cli(cmd: list[str], *, stdin: str, env: dict[str, str], cwd: str, timeout: float, name: str,
+            cancel_event: Optional[threading.Event] = None) -> subprocess.CompletedProcess[str]:
+    try:
+        return run_cancelable(cmd, stdin=stdin, env=env, cwd=cwd, timeout=timeout, cancel_event=cancel_event)
     except FileNotFoundError:
         raise AIError(sl.tr(f"找不到 {name}（{cmd[0]}）。", f"{name} was not found ({cmd[0]}).")) from None
     except subprocess.TimeoutExpired:
@@ -477,7 +579,8 @@ class ClaudeCodeSuggester(_CachedStatus):
                            f"Claude Code is signed in with {method}; this may be billed as API usage."))
         return {**base, "available": True, "reason": "", "setup": [], "note": note}
 
-    def complete(self, prompt: Prompt) -> tuple[dict[str, Any], dict[str, Any]]:
+    def complete(self, prompt: Prompt, cancel_event: Optional[threading.Event] = None
+                 ) -> tuple[dict[str, Any], dict[str, Any]]:
         binary = find_cli("claude", "STAR_LISTS_CLAUDE_BIN")
         if not binary:
             raise AIError(sl.tr("没有找到 Claude Code（claude 命令）。", "Claude Code (the claude command) was not found."))
@@ -486,7 +589,7 @@ class ClaudeCodeSuggester(_CachedStatus):
                "--no-session-persistence", "--model", self.model, "--effort", self.effort]
         with tempfile.TemporaryDirectory(prefix="starshelf-ai-") as cwd:
             res = run_cli(cmd, stdin=prompt.user, env=cli_env(binary, self.DROP_ENV), cwd=cwd,
-                          timeout=CLI_TIMEOUT, name="Claude Code")
+                          timeout=CLI_TIMEOUT, name="Claude Code", cancel_event=cancel_event)
         try:
             out = json.loads(res.stdout)
         except json.JSONDecodeError:
@@ -557,7 +660,8 @@ class CodexSuggester(_CachedStatus):
                            "Codex is signed in with an API key; this is billed as OpenAI API usage."))
         return {**base, "available": True, "reason": "", "setup": [], "note": note}
 
-    def complete(self, prompt: Prompt) -> tuple[dict[str, Any], dict[str, Any]]:
+    def complete(self, prompt: Prompt, cancel_event: Optional[threading.Event] = None
+                 ) -> tuple[dict[str, Any], dict[str, Any]]:
         binary = find_cli("codex", "STAR_LISTS_CODEX_BIN")
         if not binary:
             raise AIError(sl.tr("没有找到 Codex（codex 命令）。", "Codex (the codex command) was not found."))
@@ -570,7 +674,8 @@ class CodexSuggester(_CachedStatus):
             if self.model:
                 cmd += ["-m", self.model]
             res = run_cli(cmd + ["-"], stdin=self.PREFACE + prompt.system + "\n\n" + prompt.user,
-                          env=cli_env(binary, self.DROP_ENV), cwd=cwd, timeout=CLI_TIMEOUT, name="Codex")
+                          env=cli_env(binary, self.DROP_ENV), cwd=cwd, timeout=CLI_TIMEOUT, name="Codex",
+                          cancel_event=cancel_event)
             text = answer.read_text(encoding="utf-8") if answer.exists() else ""
         usage: dict[str, Any] = {"backend": self.id, "model": self.model or self._default_model()}
         failure = ""
@@ -746,7 +851,8 @@ class AntigravitySuggester(_CachedStatus):
                                    "and try again when the network and account work.").split("\n")}
         return {**base, "available": True, "reason": "", "setup": []}
 
-    def complete(self, prompt: Prompt) -> tuple[dict[str, Any], dict[str, Any]]:
+    def complete(self, prompt: Prompt, cancel_event: Optional[threading.Event] = None
+                 ) -> tuple[dict[str, Any], dict[str, Any]]:
         binary = find_cli("agy", "STAR_LISTS_AGY_BIN")
         if not binary:
             raise AIError(self._missing())
@@ -766,9 +872,9 @@ class AntigravitySuggester(_CachedStatus):
                    + ["--disable-slash-commands", "--sandbox", "--settings", str(settings),
                       "--print-timeout", AGY_PRINT_TIMEOUT])
             try:
-                res = subprocess.run(cmd, input=json.dumps(event, ensure_ascii=False) + "\n", capture_output=True,
-                                     text=True, errors="replace", env=agy_env(binary), cwd=str(cwd),
-                                     timeout=self.timeout)
+                res = run_cancelable(cmd, stdin=json.dumps(event, ensure_ascii=False) + "\n", errors="replace",
+                                     env=agy_env(binary), cwd=str(cwd), timeout=self.timeout,
+                                     cancel_event=cancel_event)
             except subprocess.TimeoutExpired:
                 minutes = max(1, round(self.timeout / 60))
                 raise AIError(sl.tr(f"Antigravity 在 {minutes} 分钟内没有完成，已停止。可以减少仓库数量后重试。",

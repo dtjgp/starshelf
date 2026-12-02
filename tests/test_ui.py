@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).parent))
 import star_lists_ai as ai  # noqa: E402
 import star_lists_ui as ui  # noqa: E402
-from fake_ai import FakeSuggester  # noqa: E402
+from fake_ai import FakeSuggester, chat_repos, list_names  # noqa: E402
 from fake_github import FakeGitHub  # noqa: E402
 from playwright.sync_api import expect, sync_playwright  # noqa: E402
 
@@ -603,6 +603,9 @@ with sync_playwright() as p:
     page.fill("#chatInput", "取消第一个仓库的 star")
     page.keyboard.press("Enter")
     expect(ai_msgs).to_have_count(3, timeout=15000)
+    check("an unstar from the AI waits for review; the draft is unchanged", ai_msgs.nth(2).locator(".staged-bar").count() == 1
+          and page.locator("#vUnstar").is_hidden())
+    ai_msgs.nth(2).locator(".stage-apply").click()
     check("unstar via chat marks the repo", page.locator("#nUnstar").inner_text() == "1")
     page.click("#vUnstar")
     check("unstar view says it is not on GitHub yet", "还没有写入 GitHub" in page.locator("#unstarPending").inner_text())
@@ -1342,8 +1345,150 @@ with sync_playwright() as p:
           and srow.locator("kbd.off").count() == 1 and srow.locator("kbd:not(.off)").count() == 1)
     sp.keyboard.press("Escape")
     sc.close()
+    # ---------------------------------------------------------------- PR #16: AI controls and review (A1-A6)
+    lst_n = lambda pg, name: int(pg.locator("#lists .litem", has_text=name).locator(".n").inner_text())  # noqa: E731
+    blank_op = {"repos": [], "list": "", "to": "", "name": "", "description": ""}
+    # A1 HTTP: one turn at a time (409), and stop is idempotent
+    fake.delay = 5
+    code1, _ = call("POST", "/api/chat", AUTH, {"lists": [], "message": "one"})
+    code2, body2 = call("POST", "/api/chat", AUTH, {"lists": [], "message": "two"})
+    code3, body3 = call("POST", "/api/chat/cancel", AUTH, {})
+    code4, body4 = call("POST", "/api/chat/cancel", AUTH, {})
+    check("A1 a second chat turn while one runs -> 409; stop -> cancelled, twice is fine",
+          code1 == 200 and code2 == 409 and "Stop" in body2.get("error", "") and code3 == 200
+          and body3.get("status") == "cancelled" and code4 == 200 and body4.get("status") == "cancelled",
+          f"{code1} {code2} {body2} {code3} {body3.get('status')} {code4}")
+
+    ac2, ap = open_page(False)
+    ap.click("#btnChat")
+    expect(ap.locator("#chatSend")).to_be_enabled(timeout=10000)
+    ai_msgs2 = ap.locator("#chatLog .msg.ai:not(.pending)")
+    # A2 Stop during a slow turn: the draft is untouched, the message comes back to the input
+    calls0, stopped0 = len(fake.calls), fake.cancelled
+    ap.fill("#chatInput", "停止测试消息")
+    ap.keyboard.press("Enter")
+    expect(ap.locator("#chatStop")).to_be_visible(timeout=10000)
+    send_hidden = ap.locator("#chatSend").is_hidden()
+    ap.click("#chatStop")
+    expect(ap.locator("#chatLog .msg.note")).to_have_text("已停止这一轮。草稿没有改动。", timeout=10000)
+    ap.wait_for_timeout(1500)   # a poll that was in flight must not add an answer
+    check("A2 Stop replaces Send while the AI works; stopping ends the turn on the server", send_hidden
+          and ap.locator("#chatStop").is_hidden() and ap.locator("#chatSend").is_visible()
+          and len(fake.calls) == calls0 + 1 and fake.cancelled == stopped0 + 1 and app.chat_job.status == "cancelled")
+    check("A2 after Stop: no answer, draft unchanged, message back in the input",
+          ai_msgs2.count() == 0 and ap.locator("#changeCount").inner_text() == "0"
+          and ap.locator("#chatInput").input_value() == "停止测试消息")
+    fake.delay = 0
+    ap.fill("#chatInput", "你好")
+    ap.keyboard.press("Enter")
+    expect(ai_msgs2).to_have_count(1, timeout=15000)
+    check("A2 a new turn works after Stop; the stopped message is not sent as history",
+          "停止测试消息" not in fake.calls[-1].user, fake.calls[-1].user[-300:])
+
+    # A3 a turn touching 15+ repos waits for review: Apply to draft / Discard
+    def big_add(prompt):
+        refs, repos = list(list_names(prompt)), chat_repos(prompt)
+        ids = [r for r, _, inside in repos if refs[0] not in inside][:16]
+        return {"reply": "加 16 个", "operations": [{**blank_op, "op": "add", "repos": ids, "list": refs[0]}]}
+    l1 = ap.locator("#lists .litem .lname").first.inner_text()
+    n1 = lst_n(ap, l1)
+    fake.answer = big_add
+    ap.fill("#chatInput", "大改动")
+    ap.keyboard.press("Enter")
+    expect(ai_msgs2).to_have_count(2, timeout=15000)
+    staged = ai_msgs2.nth(1)
+    check("A3 a 16-repo turn is shown as a proposal; the draft is unchanged", staged.locator(".staged-bar").count() == 1
+          and "+16" in staged.locator(".changes").inner_text() and lst_n(ap, l1) == n1
+          and ap.locator("#changeCount").inner_text() == "0" and staged.locator(".undo-turn").count() == 0
+          and staged.locator(".undo-list").count() == 0, staged.inner_text()[:300])
+    staged.locator(".stage-apply").click()
+    check("A3 Apply to draft adds all 16 as one undoable step", lst_n(ap, l1) == n1 + 16
+          and staged.locator(".staged-bar").count() == 0 and staged.locator(".undo-turn").is_enabled()
+          and staged.locator(".undo-list").count() == 1)
+    ap.locator("body").click(position={"x": 700, "y": 10})
+    ap.keyboard.press(f"{M}+z")
+    check("A3 one Undo takes back the whole applied proposal", lst_n(ap, l1) == n1, str(lst_n(ap, l1)))
+    ap.keyboard.press(f"{M}+Shift+z")
+    ap.fill("#chatInput", "再来一次")
+    ap.keyboard.press("Enter")
+    expect(ai_msgs2).to_have_count(3, timeout=15000)
+    ai_msgs2.nth(2).locator(".stage-discard").click()
+    check("A3 Discard leaves the draft as it was", lst_n(ap, l1) == n1 + 16
+          and "已放弃，草稿没有改动" in ai_msgs2.nth(2).inner_text() and ai_msgs2.nth(2).locator(".stage-apply").count() == 0)
+    clean(ap)
+
+    # A4 any delete_list or unstar waits for review, even for one item
+    def del_list(prompt):
+        return {"reply": "删掉第二个", "operations": [{**blank_op, "op": "delete_list", "list": list(list_names(prompt))[1]}]}
+    def one_unstar(prompt):
+        refs = list(list_names(prompt))
+        first = next(r for r, _, inside in chat_repos(prompt) if refs[0] in inside)
+        return {"reply": "取消一个", "operations": [{**blank_op, "op": "unstar", "repos": [first]}]}
+    l2 = ap.locator("#lists .litem .lname").nth(1).inner_text()
+    fake.answer = del_list
+    ap.fill("#chatInput", "删列表")
+    ap.keyboard.press("Enter")
+    expect(ai_msgs2).to_have_count(4, timeout=15000)
+    doomed_before = "doomed" in (ap.locator("#lists .litem", has_text=l2).get_attribute("class") or "")
+    ai_msgs2.nth(3).locator(".stage-apply").click()
+    check("A4 a list deletion waits for review, then Apply marks the list for deletion", not doomed_before
+          and "doomed" in (ap.locator("#lists .litem", has_text=l2).get_attribute("class") or ""))
+    clean(ap)
+    fake.answer = one_unstar
+    ap.fill("#chatInput", "取消一个")
+    ap.keyboard.press("Enter")
+    expect(ai_msgs2).to_have_count(5, timeout=15000)
+    ai_msgs2.nth(4).locator(".stage-discard").click()
+    check("A4 a single unstar waits for review; Discard leaves nothing marked", ap.locator("#vUnstar").is_hidden()
+          and ap.locator("#changeCount").inner_text() == "0")
+    fake.answer = None
+
+    # A5 a repo in a change card shows its row: view switched, filters cleared, scrolled and flashed
+    ap.fill("#chatInput", "请把第二个列表的两个仓库移到第一个")
+    ap.keyboard.press("Enter")
+    expect(ai_msgs2).to_have_count(6, timeout=15000)
+    move = ai_msgs2.nth(5)
+    target = move.locator(".change li.add .rjump").first
+    name = target.inner_text()
+    ap.click(".vbtn[data-view=none]")
+    search(ap, "zzzz-no-match")
+    target.click()
+    row = ap.locator("#rows .row", has_text=name)
+    flashed = "flash" in (row.get_attribute("class") or "")
+    try:   # smooth scrolling over a long list takes a moment
+        ap.wait_for_function("""n => { const r = [...document.querySelectorAll('#rows .row')].find(x => x.textContent.includes(n));
+            if (!r) return false; const b = r.getBoundingClientRect(); return b.top >= 0 && b.bottom <= innerHeight; }""",
+                             arg=name, timeout=5000)
+        in_view = True
+    except Exception:  # noqa: BLE001 - reported by the check below
+        in_view = False
+    check("A5 clicking a repo in a change card shows and flashes its row", row.count() == 1 and flashed and in_view
+          and ap.locator("#q").input_value() == "" and ap.locator("#viewTitle").inner_text() == "全部 star",
+          f"{name} flashed={flashed} in_view={in_view} {row.count()}")
+
+    # A6 per-list undo still works after a later manual edit, and is itself undoable
+    l1, l2 = ap.locator("#lists .litem .lname").all_inner_texts()[:2]
+    a1, a2 = lst_n(ap, l1), lst_n(ap, l2)
+    change(ap, 7, 2)                      # a manual edit after the AI step
+    whole = move.locator(".undo-turn")
+    move.locator(".change", has_text=l1).locator(".undo-list").click()
+    check("A6 'Undo this list' reverses only that list, after a manual edit (whole-step undo is blocked)",
+          lst_n(ap, l1) == a1 - 2 and lst_n(ap, l2) == a2 and whole.is_disabled()
+          and int(ap.locator("#changeCount").inner_text()) > 0, f"{lst_n(ap, l1)} {a1} {lst_n(ap, l2)} {a2}")
+    ap.locator("#toast").evaluate("el => el.hidden = true")
+    ap.locator("body").click(position={"x": 700, "y": 10})
+    ap.keyboard.press(f"{M}+z")
+    after_undo = lst_n(ap, l1)
+    ap.keyboard.press(f"{M}+Shift+z")
+    check("A6 Undo / Redo bring the list's part back and take it out again", after_undo == a1 and lst_n(ap, l1) == a1 - 2,
+          f"{after_undo} {lst_n(ap, l1)}")
+    move.locator(".change", has_text=l1).locator(".undo-list").click()
+    check("A6 nothing left to undo -> a clear note, no change", lst_n(ap, l1) == a1 - 2
+          and "已经没有这一步的改动" in ap.locator("#toastMsg").inner_text(), ap.locator("#toastMsg").inner_text())
+    clean(ap)
+    ac2.close()
     ac.close()
-    check("no JS errors or missing strings (PR #3 and #15 checks)", not errors, "\n".join(errors[:10]))
+    check("no JS errors or missing strings (PR #3, #15 and #16 checks)", not errors, "\n".join(errors[:10]))
     browser.close()
 
 server.shutdown()
