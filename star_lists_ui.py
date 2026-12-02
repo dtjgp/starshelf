@@ -29,6 +29,7 @@ import threading
 import time
 import traceback
 import webbrowser
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -378,9 +379,34 @@ class App:
 
     # ---- AI assistant (draft only: nothing here writes to GitHub)
     def _backends(self) -> dict[str, Any]:
-        backends = [s.status() for s in self.suggesters]
+        """Every backend's status, probed at the same time (each check may start a slow CLI), in a fixed order."""
+        lang = sl.get_lang()   # the language is per thread: each probe thread uses the request's language
+
+        def probe(s: ai.Suggester) -> dict[str, Any]:
+            sl.set_lang(lang)
+            return s.status()
+
+        if len(self.suggesters) <= 1:
+            backends = [s.status() for s in self.suggesters]
+        else:
+            with ThreadPoolExecutor(max_workers=len(self.suggesters), thread_name_prefix="star-lists-probe") as pool:
+                backends = list(pool.map(probe, self.suggesters))   # map keeps the order of self.suggesters
         default = next((b["id"] for b in backends if b.get("available")), backends[0]["id"] if backends else "")
         return {"backends": backends, "default": default}
+
+    def warm_backends(self, lang: str = "en") -> threading.Thread:
+        """Check the AI backends once in the background, so the assistant opens without a wait.
+
+        Only ``main()`` calls this; tests that build an ``App`` stay deterministic."""
+        def run() -> None:
+            sl.set_lang(lang)
+            try:
+                self._backends()
+            except Exception:  # noqa: BLE001 - a failed warm-up only means the first open checks again
+                pass
+        t = threading.Thread(target=run, daemon=True, name="star-lists-warm-ai")
+        t.start()
+        return t
 
     def _pick_backend(self, body: dict[str, Any]) -> tuple[ai.Suggester, dict[str, Any]]:
         wanted = body.get("backend") or self._backends()["default"]
@@ -727,6 +753,7 @@ def main(argv: Optional[list[str]] = None, client: Optional[sl.Client] = None) -
         app = App(client, workdir, sleep=args.sleep, settle=args.settle,
                   suggesters=ai.default_backends(), lang=args.lang)
         server = build_server(app, args.port)
+        app.warm_backends(args.lang)
     except sl.StarListsError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2

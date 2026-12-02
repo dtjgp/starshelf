@@ -12,8 +12,8 @@
 // preventDefault, so the menu item with the same key does not fire again. Choosing a menu item with
 // the mouse sends the command to the page (window.starshelfCommand, arguments passed separately, never
 // spliced into the script). The page reports its state (message "state"), which enables and checks
-// the menu items. Messages are accepted only from the backend's own page (main frame, 127.0.0.1,
-// the backend's port).
+// the menu items. Messages are accepted only from the backend's own page (main frame, http,
+// 127.0.0.1, the backend's port). Unapplied changes show as the close button's dot and a Dock badge.
 
 import Cocoa
 import WebKit
@@ -44,17 +44,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     /// What the page last reported; it decides which menu items are enabled or checked.
     private struct PageState {
         var ready = false, canUndo = false, canRedo = false, running = false, chatOpen = false
-        var hasUnstar = false, typing = false
+        var hasUnstar = false, typing = false, listsFull = false
         var changes = 0
         var modal = "none", view = "all"
     }
-    private var page = PageState()
+    private var page = PageState() {
+        didSet { showUnapplied() }
+    }
+
+    /// Unapplied draft changes: the dot in the close button and a number on the Dock icon.
+    private func showUnapplied() {
+        let n = page.ready ? page.changes : 0
+        window?.isDocumentEdited = n > 0
+        NSApp.dockTile.badgeLabel = n > 0 ? String(n) : nil
+    }
 
     /// Only the backend's own page, in the main frame, may talk to the app.
     private func trusted(_ message: WKScriptMessage) -> Bool {
         let origin = message.frameInfo.securityOrigin
         guard message.frameInfo.isMainFrame, let port = serverURL?.port else { return false }
-        return origin.host == "127.0.0.1" && origin.port == port
+        return origin.protocol == "http" && origin.host == "127.0.0.1" && origin.port == port
     }
 
     /// The page reports its language (on load and when the user switches it) and its state.
@@ -75,6 +84,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
                 next.chatOpen = st["chatOpen"] as? Bool ?? false
                 next.hasUnstar = st["hasUnstar"] as? Bool ?? false
                 next.typing = st["typing"] as? Bool ?? false
+                next.listsFull = st["listsFull"] as? Bool ?? false
                 next.changes = st["changes"] as? Int ?? 0
                 if let m = st["modal"] as? String, ["none", "list", "review", "backup", "shortcuts", "other"].contains(m) { next.modal = m }
                 if let v = st["view"] as? String, ["all", "none", "unstar", "list"].contains(v) { next.view = v }
@@ -264,10 +274,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         request.setValue(token, forHTTPHeaderField: "X-Session")
         request.timeoutInterval = 3
         URLSession.shared.dataTask(with: request) { data, _, _ in
-            var running = false
-            if let data, let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-                running = (obj["status"] as? String) == "running"
-            }
+            // immutable values only cross to the main thread (Swift 6 strict concurrency)
+            let obj = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+            let running = (obj?["status"] as? String) == "running"
             DispatchQueue.main.async { MainActor.assumeIsolated { self.confirmQuit(running: running) } }
         }.resume()
         return .terminateLater
@@ -412,7 +421,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         default: break
         }
         switch cmd {
-        case .listNew: return free && !p.running
+        case .listNew: return free && !p.running && !p.listsFull
         case .draftPreview: return p.ready && (p.changes > 0 || p.running) && (p.modal == "none" || p.modal == "review")
         case .githubRefresh: return free && p.changes == 0 && !p.running
         case .backupsOpen: return free

@@ -798,6 +798,39 @@ check("default language from the locale", ui.default_lang({"LANG": "zh_CN.UTF-8"
       and ui.default_lang({"LANG": "en_US.UTF-8"}) == "en" and ui.default_lang({}) == "en"
       and ui.default_lang({"LC_ALL": "zh_TW.UTF-8", "LANG": "en_US.UTF-8"}) == "zh")
 
+
+class SlowStatus(FakeSuggester):
+    """A backend whose status check takes a while, like a real CLI probe; it records the thread's language."""
+
+    def __init__(self, id: str, wait: float) -> None:
+        super().__init__(id=id, label=id)
+        self.wait, self.langs = wait, []
+
+    def status(self) -> dict[str, Any]:
+        time.sleep(self.wait)
+        self.langs.append(sl.get_lang())
+        return super().status()
+
+
+slow = [SlowStatus("claude-code", 0.4), SlowStatus("codex", 0.1), SlowStatus("antigravity", 0.25)]
+slow[0].available = False
+app_slow = ui.App(None, work, suggesters=slow)
+sl.set_lang("zh")
+t0 = time.monotonic()
+b = app_slow._backends()
+took = time.monotonic() - t0
+check("backends are probed at the same time, in their fixed order", took < 0.65
+      and [x["id"] for x in b["backends"]] == ["claude-code", "codex", "antigravity"] and b["default"] == "codex",
+      f"{took:.2f}s {b}")
+check("each parallel probe uses the request's language", all(s.langs == ["zh"] for s in slow)
+      and b["backends"][0]["reason"] == "claude-code 还没有登录。", str([s.langs for s in slow]))
+check("an App does not probe the backends by itself (tests stay deterministic)",
+      not any(s.calls for s in slow) and len(slow[0].langs) == 1)
+sl.set_lang("en")
+app_slow.warm_backends("en").join(5)
+check("warm-up probes every backend once in the background, in the given language",
+      [s.langs for s in slow] == [["zh", "en"]] * 3, str([s.langs for s in slow]))
+
 # --------------------------------------------------------------------------- report
 fails = [r for r in results if not r[1]]
 for name, ok, detail in fails:
