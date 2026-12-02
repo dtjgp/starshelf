@@ -33,7 +33,8 @@ class FakeGitHub:
         for r in snap["repos"]:
             g.repos[r["id"]] = {"id": r["id"], "nameWithOwner": r["full_name"], "description": r["description"],
                                 "url": r["url"], "stargazerCount": r["stars"], "isArchived": r["archived"],
-                                "pushedAt": r["pushed_at"], "primaryLanguage": {"name": r["language"]} if r["language"] else None}
+                                "pushedAt": r["pushed_at"], "primaryLanguage": {"name": r["language"]} if r["language"] else None,
+                                "repositoryTopics": {"nodes": [{"topic": {"name": t}} for t in r.get("topics") or []]}}
             if r["starred"]:
                 g.starred.append(r["id"])
                 g.starred_at[r["id"]] = r["starred_at"]
@@ -51,6 +52,17 @@ class FakeGitHub:
 
     def lid(self, name: str) -> str:
         return next(l for l, d in self.lists.items() if d["name"] == name)
+
+    def set_topics(self, name: str, topics: list[str]) -> None:
+        self.repos[self.rid(name)]["repositoryTopics"] = {"nodes": [{"topic": {"name": t}} for t in topics]}
+
+    def _node(self, rid: str, n_topics: int) -> dict[str, Any]:
+        """A starred repo node; repositoryTopics (default: none) only when asked, limited like `first: N`."""
+        node = {k: v for k, v in self.repos[rid].items() if k != "repositoryTopics"}
+        if n_topics:
+            nodes = (self.repos[rid].get("repositoryTopics") or {}).get("nodes") or []
+            node["repositoryTopics"] = {"nodes": nodes[:n_topics]}
+        return node
 
     def _page(self, seq: list[Any], after: Optional[str]) -> tuple[list[Any], dict[str, Any]]:
         start = int(after) if after else 0
@@ -75,7 +87,9 @@ class FakeGitHub:
             return {"viewer": {"login": self.login}}
         if op == "Stars":
             chunk, info = self._page(self.starred, v.get("after"))
-            edges = [{"starredAt": self.starred_at.get(r, "2026-01-01T00:00:00Z"), "node": self.repos[r]} for r in chunk]
+            first = re.search(r"repositoryTopics\(first:\s*(\d+)\)", query)
+            edges = [{"starredAt": self.starred_at.get(r, "2026-01-01T00:00:00Z"),
+                      "node": self._node(r, int(first[1]) if first else 0)} for r in chunk]
             return {"viewer": {"starredRepositories": {"edges": edges, "pageInfo": info}}}
         if op == "Lists":
             chunk, info = self._page(list(self.lists), v.get("after"))
