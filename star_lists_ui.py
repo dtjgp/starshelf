@@ -76,7 +76,8 @@ def state_payload(state: sl.State) -> dict[str, Any]:
         "repos": [{"id": r.id, "full_name": r.full_name, "description": r.description,
                    "language": r.language, "stars": r.stars, "archived": r.archived,
                    "pushed_at": r.pushed_at, "starred_at": r.starred_at,
-                   "url": r.url or f"https://github.com/{r.full_name}", "starred": r.starred}
+                   "url": r.url or f"https://github.com/{r.full_name}", "starred": r.starred,
+                   "topics": list(r.topics)}
                   for r in state.repos.values()],
     }
 

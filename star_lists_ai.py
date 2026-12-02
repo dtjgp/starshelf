@@ -226,6 +226,9 @@ def parse_chat(body: dict[str, Any], baseline: sl.State) -> ChatRequest:
     return ChatRequest(lists, unstar, history[-CHAT_HISTORY_MAX:], message[:MESSAGE_MAX])
 
 
+PROMPT_TOPICS = 5   # topics per repo in the chat prompt
+
+
 def build_chat_prompt(req: ChatRequest, repos: dict[str, sl.RepoInfo]) -> Prompt:
     """Draft lists, every repo (with its lists), the conversation and the newest message."""
     p = Prompt(chat_system(), "", CHAT_SCHEMA)
@@ -243,7 +246,8 @@ def build_chat_prompt(req: ChatRequest, repos: dict[str, sl.RepoInfo]) -> Prompt
     out = [f"Draft lists ({len(req.lists)}), as: id | name | description | number of repos:" if req.lists
            else "Draft lists: none yet."]
     out += [f"{key_ref[l.key]} | {l.name} | {_clip(l.description, 200) or '-'} | {len(l.items)}" for l in req.lists]
-    out.append(f"\nRepositories ({len(scope)}), as: id | owner/name | language | description | in: lists")
+    out.append(f"\nRepositories ({len(scope)}), as: id | owner/name | language | description | in: lists"
+               f" (then, when known: topics: up to {PROMPT_TOPICS} GitHub topics)")
     for i, rid in enumerate(scope, 1):
         r = repos[rid]
         ref = f"r{i}"
@@ -255,6 +259,9 @@ def build_chat_prompt(req: ChatRequest, repos: dict[str, sl.RepoInfo]) -> Prompt
             line += " | MARKED TO UNSTAR"
         if r.archived:
             line += " | archived"
+        topics = [_clip(t, 50) for t in (r.topics or [])[:PROMPT_TOPICS]]
+        if topics:   # helps with repos whose description is empty or vague; capped to keep the prompt small
+            line += " | topics: " + ",".join(topics)
         out.append(line)
     if req.history:
         out.append("\nConversation so far:")
