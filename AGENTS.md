@@ -6,7 +6,7 @@ Starshelf reorganises GitHub **Star Lists** in bulk (create, rename and delete l
 remove starred repos) through the GraphQL API, because GitHub's web UI edits one item at a time.
 It has a CLI (`star_lists.py`), a local web UI (`star_lists_ui.py` + `star_lists_ui.html`) and a
 native macOS app (`app/`, a WKWebView shell that starts the Python backend). An optional AI
-assistant (「AI 助手」) edits the draft through the local Claude Code or Codex CLI.
+assistant (「AI 助手」) edits the draft through the local Claude Code, Codex or Antigravity CLI.
 
 ## Read first
 
@@ -20,8 +20,8 @@ Ask the owner before each of these. Tests never do them.
 
 - **Writes to the real GitHub account:** `apply`, `restore`, unstar, and list deletion. Each real
   write needs its own approval. Tests use the in-memory fake GitHub (`tests/fake_github.py`).
-- **Real AI turns:** they use the owner's Claude Code or Codex subscription quota. Use demo data
-  (`tests/fixtures/demo_snapshot.json`) and ask first.
+- **Real AI turns:** they use the owner's Claude Code, Codex or Antigravity subscription quota.
+  Use demo data (`tests/fixtures/demo_snapshot.json`) and ask first.
 - **Personal data:** never delete or rewrite `stars_backup/` (snapshots, journals, draft, baseline),
   and never commit it.
 - **Publication:** push, PR merge and release. Merging is always the owner's call; never enable
@@ -63,8 +63,13 @@ Ask the owner before each of these. Tests never do them.
   --dir <data dir>` and loads the printed URL. It bundles its own copies of the `.py` and `.html`
   files. Bundle id `io.github.dtjgp.starshelf`; data dir = user default `SLDataDir`, else
   Info.plist, else `~/Library/Application Support/Starshelf`. Ad-hoc signed, universal, macOS 14+.
+  Uses a transparent unified titlebar (`StarshelfPanel` dynamic colour synced with `--panel` and
+  `showPage`), origin-checked `WKScriptMessageHandler` (`starshelf`), whitelisted
+  `callAsyncJavaScript` command bridge (`window.starshelfCommand`) driving native `NSMenu` items
+  (`⌘R` refreshes from GitHub; `⌥⌘R` reloads the WebView; `⌘↩` in preview only focuses Apply), and
+  the Plan A "Cobalt Glass Shelf" icon (`AppIcon.icns` + macOS 26 layered `AppIcon.icon`).
 - **AI assistant** (`star_lists_ai.py`, `GET/POST /api/chat`): one turn runs in the background.
-  Backends:
+  Backends (in default order):
   - `claude-code`: `claude -p` with `--tools ""`, `--strict-mcp-config`, `--setting-sources project`,
     stdin prompt, empty temp cwd. The child env drops `ANTHROPIC_*` keys and parent-session vars
     (`CLAUDECODE`, `CLAUDE_CODE_*`, `CLAUDE_AGENT_SDK_*`); without that, a run started inside a
@@ -72,6 +77,13 @@ Ask the owner before each of these. Tests never do them.
   - `codex`: `codex exec --sandbox read-only --ephemeral --ignore-user-config --ignore-rules`. Its
     tools and MCP cannot be fully disabled, so the page shows a prompt-injection warning; the owner
     accepted this with the warning.
+  - `antigravity`: `agy --input-format stream-json --output-format stream-json --json-schema ...
+    --disable-slash-commands --sandbox --settings ...` (default model `gemini-4-neon-high`,
+    overridable via `STAR_LISTS_AGY_MODEL` / `STAR_LISTS_AGY_BIN`). Status uses quota-free
+    `agy usage --json` (60s per-language cache); both `_check()` and `complete()` enforce the plan
+    billing guard on `~/.gemini/antigravity-cli/settings.json`; uses an allowlisted child env and
+    session-only deny-all `permissions.deny` + `toolPermission: "strict"`, and shows a bilingual
+    prompt-injection warning because terminal sandbox ≠ global read-only.
   The AI sees ids `r1…` / `L1…` only; `interpret_chat()` maps them back and drops invalid steps.
   The page applies the operations to the draft as ONE undoable edit and never writes to GitHub.
 
@@ -79,10 +91,15 @@ Ask the owner before each of these. Tests never do them.
 
 Do not reopen these without a new reason from the owner.
 
-- AI runs only through the local Claude Code or Codex subscription. There is no Anthropic API
-  backend (removed in PR #3).
+- AI runs only through the local Claude Code, Codex or Antigravity subscription. There is no
+  Anthropic API backend (removed in PR #3).
 - 「AI 建议」 was removed; only the 「AI 助手」 chat remains (PR #5).
-- Gold only means "changed"; never use gold as a list colour.
+- Gold only means "changed"; never use gold as a list colour (no palette hue in 20°–60°), brand
+  star (monochrome), progress bar (`--accent`) or zero-count badge.
+- Local system typography (`-apple-system` SF Pro + `PingFang SC` + `ui-monospace`, zero external
+  CDN fonts) and WCAG AA ≥ 4.5:1 contrast across Light and Dark modes (PR #10).
+- Essential native macOS shortcuts (`⌘F`, `⌘N`, `⌘1–3`, `⌘I`, `⌘↩`, `⌘R`, `⌘/` cheat sheet, IME
+  `isComposing` guard; PR #13). Do not add vim/row-triage cursor bindings without owner approval.
 - UI copy is bilingual: every page string lives in the `STR` table in `star_lists_ui.html` as
   `[zh, en]`; server and AI messages use `sl.tr(zh, en)`. Add both forms for new text.
 - The owner reorganises the taxonomy in the app. Pre-fill a draft only when asked.
@@ -100,7 +117,8 @@ python3 tests/test_ui.py         # needs playwright + chromium
 - All tests use the fake GitHub and fake AI; no network or token is needed.
 - After you change `star_lists.py`, `star_lists_ui.py`, `star_lists_ai.py` or the HTML, run all
   four, then rebuild the app: `cd app && ./build_app.sh --install`.
-- CI runs the four tests on Python 3.9 and 3.12. Keep the code Python 3.9-compatible.
+- CI runs the four tests on Python 3.9 (`ubuntu-24.04`) and 3.12 (`ubuntu-latest`). Keep the code
+  Python 3.9-compatible.
 - Screenshot changes: `tests/make_screenshots.py` redraws `docs/screenshots/` (zh and en) from
   demo data.
 
