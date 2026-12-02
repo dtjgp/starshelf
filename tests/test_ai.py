@@ -36,6 +36,26 @@ def raises(fn: Any, text: str) -> bool:
 
 
 # --------------------------------------------------------------------------- synthetic account
+def gone(pid: int, wait: float = 3.0) -> bool:
+    """True once process pid no longer exists (an orphan is reaped by init shortly after it dies)."""
+    end = time.monotonic() + wait
+    while time.monotonic() < end:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            return False
+        time.sleep(0.05)
+    return False
+
+
+def stop_after(seconds: float) -> threading.Event:
+    ev = threading.Event()
+    threading.Timer(seconds, ev.set).start()
+    return ev
+
+
 def state() -> sl.State:
     repos = {f"R{i}": sl.RepoInfo(f"R{i}", f"alice/repo{i}", starred=i <= 10, language="Python" if i % 2 else "",
                                   description=f"tool number {i} " + ("x" * 300 if i == 1 else ""))
@@ -116,6 +136,11 @@ stdin = sys.stdin.read()
 with open({str(LOG)!r}, "a") as f:
     f.write(json.dumps({{"tool": "claude", "args": args, "stdin": stdin, "cwd": os.getcwd(),
                         "api_key": "ANTHROPIC_API_KEY" in os.environ}}) + "\\n")
+if mode == "slow":   # a long turn that also started a helper process; Stop must end both
+    import subprocess, time
+    kid = subprocess.Popen(["sleep", "30"])
+    open({str(bindir / "slow.json")!r}, "w").write(json.dumps({{"pid": os.getpid(), "kid": kid.pid, "cwd": os.getcwd()}}))
+    time.sleep(30)
 if mode == "error":
     print(json.dumps({{"type": "result", "subtype": "success", "is_error": True, "result": "Usage limit reached"}})); sys.exit(1)
 if mode == "garbage":
@@ -136,6 +161,11 @@ schema = open(args[args.index("--output-schema") + 1]).read()
 with open({str(LOG)!r}, "a") as f:
     f.write(json.dumps({{"tool": "codex", "args": args, "stdin": stdin, "cwd": os.getcwd(), "schema": schema,
                         "api_key": "OPENAI_API_KEY" in os.environ, "path0": os.environ["PATH"].split(os.pathsep)[0]}}) + "\\n")
+if mode == "slow":   # a long turn that also started a helper process; Stop must end both
+    import subprocess, time
+    kid = subprocess.Popen(["sleep", "30"])
+    open({str(bindir / "slow.json")!r}, "w").write(json.dumps({{"pid": os.getpid(), "kid": kid.pid, "cwd": os.getcwd()}}))
+    time.sleep(30)
 print(json.dumps({{"type": "thread.started", "thread_id": "t"}}))
 if mode == "error":
     print(json.dumps({{"type": "turn.failed", "error": {{"message": "usage limit"}}}})); sys.exit(1)
@@ -213,6 +243,36 @@ try:
           and "ANTHROPIC_API_KEY" not in env)
     check("only subscription backends: Claude Code, then Codex, then Antigravity",
           [b.id for b in ai.default_backends()] == ["claude-code", "codex", "antigravity"])
+
+    # Stop: the CLI, the processes it started and its temp folder are gone; no answer is used
+    os.environ.update({"FAKE_MODE": "slow", "STAR_LISTS_CLAUDE_BIN": str(bindir / "claude"),
+                       "STAR_LISTS_CODEX_BIN": str(bindir / "codex")})
+    for name, backend in (("claude", ai.ClaudeCodeSuggester()), ("codex", ai.CodexSuggester())):
+        info = bindir / "slow.json"
+        if info.exists():
+            info.unlink()
+        t0 = time.monotonic()
+        try:
+            backend.complete(P, cancel_event=stop_after(0.6))
+            err = "no error"
+        except ai.AICancelled as exc:
+            err = "cancelled:" + str(exc)
+        except Exception as exc:  # noqa: BLE001
+            err = repr(exc)
+        took = time.monotonic() - t0
+        d = json.loads(info.read_text()) if info.exists() else {}
+        check(f"{name}: Stop ends a slow turn at once with AICancelled", err.startswith("cancelled:") and took < 4,
+              f"{err} {took:.1f}s")
+        check(f"{name}: Stop kills the CLI and the process it started, and removes the temp folder",
+              d and gone(d["pid"]) and gone(d["kid"]) and not os.path.exists(d["cwd"]), str(d))
+    os.environ["FAKE_MODE"] = ""
+    try:
+        ai.ClaudeCodeSuggester().complete(P, cancel_event=threading.Event())
+        ok = True
+    except Exception as exc:  # noqa: BLE001
+        ok = False
+        print(exc)
+    check("claude: an unset stop signal changes nothing", ok)
 finally:
     for k, v in saved_env.items():
         os.environ.pop(k, None)
@@ -590,6 +650,16 @@ try:
     slow.timeout = 0.5
     ok, msg = agy_fails(lambda: slow.complete(P), "Antigravity")
     check("agy: timeout -> error", ok and "没有完成" in msg, msg)
+    t0 = time.monotonic()
+    try:
+        ai.AntigravitySuggester().complete(P, cancel_event=stop_after(0.5))
+        err = "no error"
+    except ai.AICancelled:
+        err = "cancelled"
+    except Exception as exc:  # noqa: BLE001
+        err = repr(exc)
+    check("agy: Stop ends a slow turn at once with AICancelled", err == "cancelled" and time.monotonic() - t0 < 4,
+          f"{err} {time.monotonic() - t0:.1f}s")
     agy_mode("")
     os.environ["STAR_LISTS_AGY_BIN"] = str(BROKEN)
     ok, msg = agy_fails(lambda: ai.AntigravitySuggester().complete(P), "无法启动 Antigravity（agy 命令）。")
@@ -718,9 +788,62 @@ j = wait(app)
 check("job finishes with a reply", j["status"] == "done" and j["result"]["reply"] == "好的，我在。" and j["result"]["operations"] == []
       and j["result"]["usage"]["model"] == "fake-model", json.dumps(j, ensure_ascii=False)[:500])
 first = app.start_chat({"lists": DRAFT, "message": "hi"})
-second = app.start_chat({"lists": DRAFT, "message": "hi"})
+try:
+    app.start_chat({"lists": DRAFT, "message": "hi"})
+    busy = ""
+except ui.Busy as exc:
+    busy = str(exc)
 j = wait(app)
-check("a newer run replaces an older one", second["id"] == first["id"] + 1 and j["id"] == second["id"] and j["status"] == "done")
+check("a second turn while one runs is refused (Busy -> HTTP 409); the first one finishes",
+      "还在处理" in busy and j["id"] == first["id"] and j["status"] == "done", busy)
+check("stop with no running turn is a no-op", app.cancel_chat({})["status"] == "done")
+fake.delay = 5
+fake.answer = lambda p: {"reply": "late", "operations": [{"op": "add", "repos": ["r1"], "list": "L1", "to": "",
+                                                          "name": "", "description": ""}]}
+running = app.start_chat({"lists": DRAFT, "message": "hi"})
+time.sleep(0.2)
+t0 = time.monotonic()
+stopped = app.cancel_chat({})
+j = wait(app)
+time.sleep(0.3)
+j = app.chat_status({})
+check("stop: the turn ends at once as cancelled, with no result and no error",
+      stopped["status"] == "cancelled" and stopped["id"] == running["id"] and time.monotonic() - t0 < 2
+      and j["status"] == "cancelled" and j["result"] is None and j["error"] == "" and fake.cancelled == 1, str(j)[:300])
+check("stop twice is fine", app.cancel_chat({})["status"] == "cancelled")
+after = app.start_chat({"lists": DRAFT, "message": "hi"})
+check("a new turn can start after a stop", after["status"] == "running" and after["id"] == running["id"] + 1)
+app.cancel_chat({})
+fake.delay, fake.answer = 0.2, None
+wait(app)
+
+
+class OldStyle:
+    """A backend whose complete() takes only the prompt (as before stop existed)."""
+    id, model = "old", "m"
+
+    def complete(self, prompt: ai.Prompt) -> tuple[dict[str, Any], dict[str, Any]]:
+        return {"reply": "ok", "operations": []}, {"backend": "old"}
+
+
+req_hi = ai.parse_chat({"lists": DRAFT, "message": "hi"}, BASE)
+check("a one-argument backend still works with a stop signal",
+      ai.chat(req_hi, BASE, OldStyle(), cancel_event=threading.Event())["reply"] == "ok")
+class LateStop(OldStyle):
+    """The stop arrives while the backend is returning its answer."""
+
+    def complete(self, prompt: ai.Prompt, cancel_event: Any = None) -> tuple[dict[str, Any], dict[str, Any]]:
+        cancel_event.set()
+        return super().complete(prompt)
+
+
+check("a stop that arrives as the answer comes back drops the answer",
+      raises(lambda: ai.chat(req_hi, BASE, LateStop(), cancel_event=threading.Event()), "已停止"))
+pre = threading.Event()
+pre.set()
+counted = FakeSuggester()
+check("a stop before the turn starts never calls the backend",
+      raises(lambda: ai.chat(req_hi, BASE, counted, cancel_event=pre), "已停止") and not counted.calls)
 fake.error = ai.AIError("模拟失败")
 app.start_chat({"lists": DRAFT, "message": "hi"})
 j = wait(app)

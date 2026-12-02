@@ -222,7 +222,7 @@ class Job:
 
 
 class AIJob:
-    """One AI assistant turn. A newer turn replaces an older one; the older thread's result is dropped."""
+    """One AI assistant turn. Only one runs at a time; a running turn can be stopped (status "cancelled")."""
 
     def __init__(self, seq: int = 0, mode: str = "", n_repos: int = 0, status: str = "idle",
                  backend: str = "", label: str = "") -> None:
@@ -231,7 +231,8 @@ class AIJob:
         self.backend = backend
         self.label = label
         self.n_repos = n_repos
-        self.status = status  # idle | running | done | failed
+        self.status = status  # idle | running | done | failed | cancelled
+        self.cancel = threading.Event()
         self.result: Optional[dict[str, Any]] = None
         self.error: Optional[str] = None
         self.started = time.time()
@@ -258,6 +259,8 @@ class App:
         # a second caller should wait for a running check instead of starting the CLIs again). A lock of
         # its own, so a slow check never blocks the draft or apply endpoints; it never takes self.lock.
         self._backends_lock = threading.Lock()
+        # Guards the chat job's status (start, stop, finish). Taken after self.lock, never before it.
+        self._chat_lock = threading.Lock()
         self.baseline: Optional[sl.State] = None
         self.job = Job()
         self.suggesters: list[ai.Suggester] = suggesters if suggesters is not None else ai.default_backends()
@@ -441,29 +444,54 @@ class App:
         with self.lock:
             if self.baseline is None:
                 raise sl.StarListsError(NOT_LOADED())
+            with self._chat_lock:
+                running = self.chat_job.status == "running"
+            if running:
+                raise Busy(sl.tr("AI 还在处理上一条消息。请等它完成，或先点「停止」。",
+                                 "The AI is still working on the last message. Wait for it, or click “Stop” first."))
             suggester, status = self._pick_backend(body)
             req = ai.parse_chat(body, self.baseline)
             baseline = self.baseline
             n_repos = sum(1 for r in baseline.repos.values() if r.starred)
             job = AIJob(self.chat_job.id + 1, "chat", n_repos, "running",
                              suggester.id, status.get("label", suggester.id))
-            self.chat_job = job
-        threading.Thread(target=self._run_ai, args=(job, lambda: ai.chat(req, baseline, suggester), sl.get_lang()),
+            with self._chat_lock:
+                self.chat_job = job
+        threading.Thread(target=self._run_ai,
+                         args=(job, lambda: ai.chat(req, baseline, suggester, cancel_event=job.cancel), sl.get_lang()),
                          daemon=True, name="star-lists-chat").start()
         return job.to_json()
+
+    def cancel_chat(self, _: dict[str, Any]) -> dict[str, Any]:
+        """Stop the running AI turn (its CLI is stopped; its answer is never used). Idempotent."""
+        with self._chat_lock:
+            job = self.chat_job
+            if job.status == "running":
+                job.cancel.set()
+                job.result, job.error = None, ""
+                job.finished = time.time()
+                job.status = "cancelled"
+            return job.to_json()
 
     def _run_ai(self, job: AIJob, work: Callable[[], dict[str, Any]], lang: str = "en") -> None:
         sl.set_lang(lang)  # the AI replies, and its messages are written, in the page's language
         try:
             result, error = work(), None
+        except ai.AICancelled:
+            result, error = None, ""
         except sl.StarListsError as exc:
             result, error = None, str(exc)
         except Exception as exc:  # noqa: BLE001 - report anything to the page
             traceback.print_exc()
             result, error = None, f"{type(exc).__name__}: {exc}"
-        job.result, job.error = result, error
-        job.finished = time.time()
-        job.status = "done" if error is None else "failed"
+        with self._chat_lock:
+            if job.cancel.is_set():   # stopped: a late answer or error is never reported
+                job.result, job.error, job.status = None, "", "cancelled"
+                job.finished = job.finished or time.time()
+                return
+            job.result, job.error = result, error
+            job.finished = time.time()
+            job.status = "done" if error is None else "failed"
 
     # ---- worker
     def _run(self, job: Job, layout: sl.Layout, snap: sl.State, strict: bool, recreate: bool, kind: str,
@@ -560,6 +588,7 @@ def make_handler(app: App) -> type[BaseHTTPRequestHandler]:
         ("GET", "/api/snapshots"): app.snapshots,
         ("GET", "/api/chat"): app.chat_status,
         ("POST", "/api/chat"): app.start_chat,
+        ("POST", "/api/chat/cancel"): app.cancel_chat,
     }
 
     class Handler(BaseHTTPRequestHandler):

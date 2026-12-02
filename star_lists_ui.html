@@ -449,6 +449,18 @@ body.resizing { cursor: col-resize; user-select: none; }
 .change li.del::marker { content: "−  "; color: var(--remove); font-weight: 600; }
 .msg.err { color: var(--remove); }
 .msg.pending { color: var(--ink-2); }
+.msg.note { align-self: center; padding: 2px 8px; font: var(--t-caption); color: var(--ink-2); }
+.chat-row #chatStop { height: 28px; }
+.staged-bar { margin-top: 8px; padding: 8px 10px; border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--rule)); border-radius: 8px;
+              background: var(--panel); font: var(--t-caption); color: var(--ink-2); white-space: normal; }
+.staged-bar p { margin: 0 0 8px; }
+.staged-actions { display: flex; gap: 8px; }
+.change li .rjump { color: inherit; text-align: left; }
+.change li .rjump:hover { text-decoration: underline; }
+.change .undo-list { margin-left: 6px; flex: none; font: var(--t-caption); }
+.row.flash { animation: rowflash 1.6s ease-out; }
+@keyframes rowflash { from { background: color-mix(in srgb, var(--accent) 24%, var(--panel)); } to { background: transparent; } }
+@media (prefers-reduced-motion: reduce) { .row.flash { animation: none; box-shadow: inset 0 0 0 2px var(--accent); } }
 .msg ul { margin: 6px 0 0; padding-left: 18px; font: var(--t-caption); white-space: normal; }
 .msg ul.done { color: var(--ink); }
 .msg ul.skipped { color: var(--ink-2); }
@@ -627,6 +639,7 @@ body.resizing { cursor: col-resize; user-select: none; }
       <textarea id="chatInput" rows="3" maxlength="2000" data-i18n-aria="chatInput"
         data-i18n-placeholder="chatPh"></textarea>
       <div class="chat-row"><span id="chatContext"></span><span class="spacer"></span><span class="keys" data-i18n="enterSends"></span>
+        <button type="button" class="danger" id="chatStop" data-i18n="stop" hidden></button>
         <button type="submit" class="primary" id="chatSend" data-i18n="send"></button></div>
     </form>
   </aside>
@@ -1021,6 +1034,21 @@ const STR = {
   opsToGone: ["有一步要移入的列表已经不存在，跳过了", "Skipped a step whose target list no longer exists"],
   opsMoved: [(w, a, b) => `把 ${w} 从${q(a)}移到${q(b)}`, (w, a, b) => `Moved ${w} from ${q(a)} to ${q(b)}`],
   aiChanged: ["已按你的要求修改了草稿。", "I changed the draft as you asked."],
+  aiStaged: ["我准备了一组改动，请先看看再决定。", "I prepared some changes. Check them before you decide."],
+  stop: ["停止", "Stop"],
+  chatStopped: ["已停止这一轮。草稿没有改动。", "Stopped. The draft did not change."],
+  stagedNote: ["这一步改动较大（涉及 15 个以上仓库、取消 star 或删除列表），所以还没有放进草稿。看过下面的改动后再决定。",
+               "This step makes big changes (15 or more repositories, unstars or list deletions), so it is not in the draft yet. Check the changes below, then decide."],
+  applyToDraft: ["应用到草稿", "Apply to draft"],
+  discardProposal: ["放弃", "Discard"],
+  proposalDiscarded: ["已放弃，草稿没有改动", "Discarded; the draft did not change"],
+  proposalNotApplied: ["这组改动没有放进草稿", "These changes were not put in the draft"],
+  undoList: ["撤销此列表", "Undo this list"],
+  undoListTitle: ["只撤销这一步对这个列表的改动；之后可以用「撤销」恢复", "Undo only this step's changes to this list; Undo brings them back"],
+  undoListDone: [l => `已撤销这一步对${q(l)}的改动`, l => `Undid this step's changes to ${q(l)}`],
+  undoListNothing: [l => `${q(l)}里已经没有这一步的改动可以撤销了。`, l => `Nothing from this step is left to undo in ${q(l)}.`],
+  jumpRepo: ["在列表中显示这个仓库", "Show this repository in the list"],
+  repoMissing: ["这个仓库不在当前的列表里。", "This repository is not in the current lists."],
   aiNoChange: ["草稿不需要修改。", "The draft needs no change."],
   aiToast: [n => `AI 助手修改了草稿（${n} 处）`, n => `The AI assistant changed the draft (${en(n, "change")})`],
 
@@ -1935,10 +1963,11 @@ function rememberBackend(id) { try { localStorage.setItem(BACKEND_KEY, id); } ca
 // divider are sent to the AI. When the GitHub state is read again (after an apply or 「重新读取」) the whole
 // conversation is archived into a read-only history (newest 10, kept in this browser only).
 const CHAT_KEY = "sl-chat", CHAT_HIST_KEY = "sl-chat-history", CHAT_HIST_MAX = 10, CHAT_CONTEXT = 12;
-const CHAT = { open: false, turns: [], fetchedAt: null, waiting: null, waitingLabel: "", poll: null,
+const CHAT = { open: false, turns: [], fetchedAt: null, waiting: null, waitingLabel: "", waitingText: "", poll: null,
                view: "current", archived: [], confirmClear: false };
 const chatKeep = t => ({ role: t.role, text: t.text, ops: t.ops, changes: t.changes, warnings: t.warnings,
-                         label: t.label, undone: t.undone, at: t.at });
+                         label: t.label, undone: t.undone, at: t.at, cancelled: t.cancelled, staged: t.staged,
+                         discarded: t.discarded, proposal: t.proposal, preview: t.preview, baseWarnings: t.baseWarnings });
 const isMessage = t => t.role === "user" || t.role === "ai";
 const nowIso = () => new Date().toISOString();
 function loadChat() {
@@ -2056,6 +2085,8 @@ function renderChat() {
     : seg === 0 ? t("ctxNew")
     : t("ctxRecent", Math.min(seg, CHAT_CONTEXT)) + (seg > CHAT_CONTEXT ? t("ctxOlder", seg - CHAT_CONTEXT) : "");
   $("#chatSend").disabled = !!CHAT.waiting || !st || !st.available;
+  $("#chatSend").hidden = !!CHAT.waiting;
+  $("#chatStop").hidden = !CHAT.waiting;
 }
 
 function historySummary(a) {
@@ -2156,16 +2187,18 @@ function draftChanges(beforeJson, afterJson) {
   for (const [key, l] of B) {
     const o = A.get(key), was = new Set(o ? o.items : []), now = new Set(l.items);
     const g = { key, name: l.name, color: l.color, created: !o, renamedFrom: o && o.name !== l.name ? o.name : null,
-                deleted: false, added: l.items.filter(id => !was.has(id)).map(nameOf),
-                removed: o ? o.items.filter(id => !now.has(id)).map(nameOf) : [] };
+                deleted: false, addedIds: l.items.filter(id => !was.has(id)), removedIds: o ? o.items.filter(id => !now.has(id)) : [] };
+    g.added = g.addedIds.map(nameOf); g.removed = g.removedIds.map(nameOf);
     if (g.created || g.renamedFrom || g.added.length || g.removed.length) groups.push(g);
   }
-  for (const [key, o] of A) if (!B.has(key)) groups.push({ key, name: o.name, color: o.color, created: false, renamedFrom: null, deleted: true, added: [], removed: [] });
+  for (const [key, o] of A) if (!B.has(key)) groups.push({ key, name: o.name, color: o.color, created: false, renamedFrom: null, deleted: true,
+                                                         wasNew: !o.id, added: [], removed: [], addedIds: [], removedIds: [] });
   const ua = new Set(a.unstar || []), ub = new Set(b.unstar || []);
-  return { groups, unstar: [...ub].filter(id => !ua.has(id)).map(nameOf), keep: [...ua].filter(id => !ub.has(id)).map(nameOf) };
+  const unstarIds = [...ub].filter(id => !ua.has(id)), keepIds = [...ua].filter(id => !ub.has(id));
+  return { groups, unstar: unstarIds.map(nameOf), keep: keepIds.map(nameOf), unstarIds, keepIds };
 }
 
-function changesEl(c) {
+function changesEl(c, opts = {}) {
   const added = c.groups.reduce((n, g) => n + g.added.length, 0), removed = c.groups.reduce((n, g) => n + g.removed.length, 0);
   const head = [t("chgLists", c.groups.length)];
   if (added) head.push(t("nAdded", added));
@@ -2173,12 +2206,17 @@ function changesEl(c) {
   if (c.unstar.length) head.push(t("nUnstar", c.unstar.length));
   if (c.keep.length) head.push(t("nKeep", c.keep.length));
   const open = c.groups.length + (c.unstar.length ? 1 : 0) + (c.keep.length ? 1 : 0) <= 2;
-  const row = (color, title, onGo, tags, items) => h("details", { class: "change", open },
+  const row = (color, title, onGo, tags, items, onUndo) => h("details", { class: "change", open },
     h("summary", {}, star(color),
       onGo ? h("button", { class: "link cname", title: t("showList"), onclick: e => { e.preventDefault(); onGo(); } }, title)
            : h("span", { class: "cname" }, title),
-      h("span", { class: "tags" }, tags)),
+      h("span", { class: "tags" }, tags),
+      onUndo ? h("button", { class: "link undo-list", title: t("undoListTitle"),
+                             onclick: e => { e.preventDefault(); e.stopPropagation(); onUndo(); } }, t("undoList")) : null),
     items.length ? h("ul", {}, items) : null);
+  // A repo line: a button that shows the repo's row in the list (plain text in read-only views).
+  const repoItem = (cls, name, id) => h("li", { class: cls }, opts.readOnly ? name
+    : h("button", { class: "link rjump", title: t("jumpRepo"), onclick: () => jumpToRepo(id, name) }, name));
   const rows = c.groups.map(g => {
     const tags = [], items = [];
     if (g.created) tags.push(h("span", { class: "tagc meta" }, t("tagNew")));
@@ -2186,15 +2224,16 @@ function changesEl(c) {
     if (g.deleted) { tags.push(h("span", { class: "tagc del" }, t("tagDeleted"))); items.push(h("li", {}, t("listDeletedNote"))); }
     if (g.added.length) tags.push(h("span", { class: "tagc add" }, `+${g.added.length}`));
     if (g.removed.length) tags.push(h("span", { class: "tagc del" }, `−${g.removed.length}`));
-    g.added.forEach(n => items.push(h("li", { class: "add" }, n)));
-    g.removed.forEach(n => items.push(h("li", { class: "del" }, n)));
+    g.added.forEach((n, i) => items.push(repoItem("add", n, (g.addedIds || [])[i])));
+    g.removed.forEach((n, i) => items.push(repoItem("del", n, (g.removedIds || [])[i])));
     const go = !g.deleted ? () => { const l = findList(g.key); if (l && !l.deleted) setView(l.key); } : null;
-    return row(PALETTE[(g.color || 0) % PALETTE.length], g.name, go, tags, items);
+    const undoable = opts.undoList && Array.isArray(g.addedIds) && !(g.deleted && g.wasNew);
+    return row(PALETTE[(g.color || 0) % PALETTE.length], g.name, go, tags, items, undoable ? () => undoListChanges(g) : null);
   });
   if (c.unstar.length) rows.push(row("var(--remove)", t("unstar"), () => S.unstar.size && setView("unstar"),
-    [h("span", { class: "tagc del" }, `${c.unstar.length}`)], c.unstar.map(n => h("li", { class: "del" }, n))));
+    [h("span", { class: "tagc del" }, `${c.unstar.length}`)], c.unstar.map((n, i) => repoItem("del", n, (c.unstarIds || [])[i]))));
   if (c.keep.length) rows.push(row("var(--add)", t("keepStar"), null,
-    [h("span", { class: "tagc add" }, `${c.keep.length}`)], c.keep.map(n => h("li", { class: "add" }, n))));
+    [h("span", { class: "tagc add" }, `${c.keep.length}`)], c.keep.map((n, i) => repoItem("add", n, (c.keepIds || [])[i]))));
   return h("div", { class: "changes" }, h("div", { class: "changes-head" }, head.join(" · ")), rows);
 }
 
@@ -2202,10 +2241,22 @@ function turnEl(turn, opts = {}) {
   const old = opts.old ? " old" : "";
   if (turn.role === "user") return h("div", { class: "msg me" + old }, turn.text);
   if (turn.role === "err") return h("div", { class: "msg ai err" + old }, turn.text);
+  if (turn.role === "note") return h("div", { class: "msg note" + old }, turn.text);
+  if (turn.staged || turn.discarded) {
+    const live = turn.staged && !opts.readOnly;
+    return h("div", { class: "msg ai" + old + (turn.staged ? " staged" : "") }, mdEl(turn.text),
+      turn.preview ? changesEl(turn.preview, { readOnly: !live }) : null,
+      (turn.warnings || []).length ? h("ul", { class: "skipped" }, turn.warnings.map(w => h("li", {}, w))) : null,
+      live ? h("div", { class: "staged-bar" }, h("p", {}, t("stagedNote")),
+        h("div", { class: "staged-actions" },
+          h("button", { class: "primary stage-apply", onclick: () => applyProposal(turn) }, t("applyToDraft")),
+          h("button", { class: "stage-discard", onclick: () => discardProposal(turn) }, t("discardProposal"))))
+        : h("div", { class: "turn-foot" }, h("span", {}, turn.discarded ? t("proposalDiscarded") : t("proposalNotApplied"))));
+  }
   const canUndo = !opts.readOnly && !!turn.after && !turn.undone && snapState() === turn.after;
   const hasChanges = turn.changes ? (turn.changes.groups.length + turn.changes.unstar.length + turn.changes.keep.length > 0) : (turn.ops || []).length > 0;
   return h("div", { class: "msg ai" + old }, mdEl(turn.text),
-    turn.changes ? (hasChanges ? changesEl(turn.changes) : null)
+    turn.changes ? (hasChanges ? changesEl(turn.changes, { readOnly: !!opts.readOnly, undoList: !opts.readOnly && !turn.undone }) : null)
       : (turn.ops || []).length ? h("ul", { class: "done" }, turn.ops.map(o => h("li", {}, o))) : null,
     (turn.warnings || []).length ? h("ul", { class: "skipped" }, turn.warnings.map(w => h("li", {}, w))) : null,
     hasChanges && opts.readOnly ? h("div", { class: "turn-foot" }, h("span", {}, turn.undone ? t("wasUndone") : t("wasApplied"))) :
@@ -2223,11 +2274,73 @@ function undoTurn(turn) {
   toast(t("turnUndone"), false);
 }
 
+// Undo only one list's part of an AI step, as a new undoable edit; works after later edits too.
+function undoListChanges(g) {
+  const l = findList(g.key);
+  if (g.deleted && l && l.deleted && listsFull()) { toast(t("listCapFull", LIST_CAP), false); return; }
+  const changed = commit(() => {
+    if (!l) return;
+    if (g.deleted) {
+      if (l.deleted && !alive().some(x => x.name.toLowerCase() === l.name.toLowerCase())) l.deleted = false;
+      return;
+    }
+    if (l.deleted) return;
+    (g.addedIds || []).forEach(id => l.items.delete(id));
+    (g.removedIds || []).forEach(id => { if (S.repos.has(id) && !S.unstar.has(id)) l.items.add(id); });
+    if (g.renamedFrom && l.name === g.name && !alive().some(x => x !== l && x.name.toLowerCase() === g.renamedFrom.toLowerCase())) {
+      l.name = g.renamedFrom;
+    }
+    if (g.created && !l.id && !l.items.size && l.name === g.name) {
+      S.lists.splice(S.lists.indexOf(l), 1);
+      if (S.view === l.key) S.view = "all";
+    }
+  });
+  if (changed) toast(t("undoListDone", g.name));
+  else toast(t("undoListNothing", g.name), false);
+}
+
+// Show a repo's row in the main list: switch view and clear filters if needed, scroll to it, flash it.
+function jumpToRepo(id, name) {
+  if (!id && name) id = ([...S.repos.values()].find(r => r.full_name === name) || {}).id;
+  if (!id || !S.repos.has(id)) { toast(t("repoMissing"), false); return; }
+  if (!viewIds().includes(id)) setView("all");
+  if (!filtered().includes(id)) {
+    cancelSearch(); $("#q").value = ""; S.q = "";
+    S.lang = ""; $("#lang").value = "";
+    S.changedOnly = false; $("#changedOnly").checked = false;
+    renderMain();
+  }
+  const row = [...document.querySelectorAll("#rows .row")].find(x => x.dataset.id === id);
+  if (!row) { toast(t("repoMissing"), false); return; }
+  const still = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  row.scrollIntoView({ block: "center", behavior: still ? "auto" : "smooth" });
+  row.classList.remove("flash");
+  void row.offsetWidth;   // restart the animation when the same row is shown again
+  row.classList.add("flash");
+  setTimeout(() => row.classList.remove("flash"), 1700);
+}
+
+async function stopChat() {
+  if (!CHAT.waiting) return;
+  const text = CHAT.waitingText;
+  clearInterval(CHAT.poll); CHAT.poll = null;
+  CHAT.waiting = null;   // a poll answer that arrives later is ignored, so nothing reaches the draft
+  try { await api("POST", "/api/chat/cancel", {}); } catch (_) { /* the server drops a late answer anyway */ }
+  const last = [...CHAT.turns].reverse().find(x => x.role === "user");
+  if (last) last.cancelled = true;   // not sent to the AI again as conversation history
+  CHAT.turns.push({ role: "note", text: t("chatStopped"), at: nowIso() });
+  const input = $("#chatInput");
+  if (!input.value.trim()) input.value = text;
+  saveChat(); renderChat();
+  input.focus();
+}
+$("#chatStop").addEventListener("click", stopChat);
+
 async function sendChat() {
   const input = $("#chatInput");
   const text = input.value.trim();
   if (!text || CHAT.waiting) return;
-  const history = currentSegment().filter(isMessage).slice(-CHAT_CONTEXT).map(turn => ({
+  const history = currentSegment().filter(x => isMessage(x) && !x.cancelled).slice(-CHAT_CONTEXT).map(turn => ({
     role: turn.role === "user" ? "user" : "assistant",
     text: turn.role === "ai" && (turn.ops || []).length ? `${turn.text}\n${t("draftNote", turn.ops, turn.undone)}` : turn.text,
   }));
@@ -2239,7 +2352,7 @@ async function sendChat() {
   saveChat();
   try {
     const j = await api("POST", "/api/chat", body);
-    CHAT.waiting = j.id; CHAT.waitingLabel = j.label;
+    CHAT.waiting = j.id; CHAT.waitingLabel = j.label; CHAT.waitingText = text;
     renderChat(); pollChat();
   } catch (err) {
     CHAT.turns.push({ role: "err", text: err.message, at: nowIso() });
@@ -2261,6 +2374,7 @@ function pollChat() {
     clearInterval(CHAT.poll); CHAT.waiting = null;
     if (j.ai) AI.status = j.ai;
     if (j.status === "done") finishChat(j.result, j.label);
+    else if (j.status === "cancelled") { CHAT.turns.push({ role: "note", text: t("chatStopped"), at: nowIso() }); saveChat(); renderChat(); }
     else { CHAT.turns.push({ role: "err", text: j.error || t("unknownError"), at: nowIso() }); saveChat(); renderChat(); }
   }, 1000);
 }
@@ -2330,7 +2444,51 @@ function applyChatOps(ops) {
   return { done, skipped };
 }
 
+// High-impact AI steps wait for the person: 15+ repositories, any unstar, or any list deletion.
+const STAGE_REPOS = 15;
+function highImpact(ops) {
+  const ids = new Set();
+  ops.forEach(o => (o.repos || []).forEach(id => S.repos.has(id) && ids.add(id)));
+  return ids.size >= STAGE_REPOS || ops.some(o => o.op === "unstar" || o.op === "delete_list");
+}
+// What the operations would change, without changing the draft.
+function previewOps(ops) {
+  const before = snapState(), seq = S.newSeq;
+  let out = { done: [], skipped: [] }, after = before;
+  try { out = applyChatOps(ops); after = snapState(); } finally { loadState(before); S.newSeq = seq; }
+  return { out, changed: before !== after, changes: draftChanges(before, after) };
+}
+function applyProposal(turn) {
+  if (!turn.staged) return;
+  const before = snapState();
+  let out = { done: [], skipped: [] };
+  const changed = commit(() => { out = applyChatOps(turn.proposal || []); });
+  S.lists.filter(l => !l.id && !l.deleted).forEach(l => rememberColor(l));
+  const after = snapState();
+  Object.assign(turn, { staged: false, proposal: null, preview: null, ops: changed ? out.done : [],
+    changes: changed ? draftChanges(before, after) : null, warnings: [...(turn.baseWarnings || []), ...out.skipped],
+    before: changed ? before : null, after: changed ? after : null });
+  saveChat(); renderChat();
+  toast(changed ? t("aiToast", out.done.length) : t("aiNoChange"), changed);
+}
+function discardProposal(turn) {
+  if (!turn.staged) return;
+  Object.assign(turn, { staged: false, discarded: true, proposal: null });
+  saveChat(); renderChat();
+}
+
 function finishChat(res, label) {
+  const ops = res.operations || [];
+  if (ops.length && highImpact(ops)) {
+    const pv = previewOps(ops);
+    if (pv.changed) {
+      CHAT.turns.push({ role: "ai", label, at: nowIso(), text: res.reply || t("aiStaged"), staged: true, proposal: ops,
+        preview: pv.changes, ops: [], changes: null, baseWarnings: res.warnings || [],
+        warnings: [...(res.warnings || []), ...pv.out.skipped] });
+      saveChat(); renderChat();
+      return;
+    }
+  }
   const before = snapState();
   let out = { done: [], skipped: [] };
   const changed = commit(() => { out = applyChatOps(res.operations || []); });
